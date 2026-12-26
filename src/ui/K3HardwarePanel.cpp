@@ -298,6 +298,13 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
             if (onParamContextMenu)
                 onParamContextMenu(paramId, s);
         };
+        s.isLocked = [this, paramId]() { return proc_.midiCc().isLocked(paramId); };
+        s.onResetDefault = [this, paramId]() {
+            if (!proc_.midiCc().isLocked(paramId)) {
+                proc_.midiCc().resetParamToDefault(paramId);
+                proc_.pushUndoSnapshot(paramId);
+            }
+        };
         addAndMakeVisible(s);
     };
     setupFader(panelVolSlider_, "Panel Volume",

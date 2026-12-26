@@ -56,6 +56,8 @@ public:
     k3_ui::K3StudioDeck& studioDeck() noexcept { return studioDeck_; }
     k3_ui::K3AdditiveDeck& additiveDeck() noexcept { return additiveDeck_; }
     k3_ui::K3Keybed& keybed() noexcept { return keybed_; }
+    suite::PatchBrowserComponent* patchBrowser() noexcept { return patchBrowser_.get(); }
+    bool isPatchBrowserOpen() const noexcept { return patchBrowser_ != nullptr && patchBrowser_->isVisible(); }
 
     void syncQwertyKeys(const std::function<bool(int)>& isKeyDownFn,
                         juce::ModifierKeys mods,

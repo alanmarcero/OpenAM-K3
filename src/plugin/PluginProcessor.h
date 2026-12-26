@@ -359,6 +359,7 @@ private:
     std::array<float, 256> rtScopeRing_{};
     int rtScopeWritePos_ = 0;
     int rtLastFwTone_ = 1;
+    std::uint32_t rtLastCcRev_ = 0u;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenAMK3Processor)
 };

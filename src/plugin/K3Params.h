@@ -162,8 +162,15 @@ inline int parseSpecValue(const Spec& s, const juce::String& text) noexcept {
     const auto lower = t.toLowerCase();
 
     if (s.k3ParamNum == 1 || s.k3ParamNum == 7) {
-        if (lower == "off" || lower.startsWith("00"))
+        if (lower == "off" || lower == "00 off")
             return 0;
+        for (int wi = 0; wi <= 33; ++wi) {
+            const auto full = formatSpecValue(s, wi).toLowerCase();
+            if (lower == full || (wi > 0 && lower == juce::String(k3::waveDisplayName(wi)).toLowerCase()))
+                return wi;
+        }
+        if (t.containsOnly("0123456789-+"))
+            return std::clamp(t.getIntValue(), 0, 33);
         for (int wi = 1; wi <= 33; ++wi) {
             if (lower.contains(juce::String(k3::waveDisplayName(wi)).toLowerCase()))
                 return wi;
@@ -171,15 +178,22 @@ inline int parseSpecValue(const Spec& s, const juce::String& text) noexcept {
         return std::clamp(t.getIntValue(), 0, 33);
     }
     if (s.k3ParamNum == 2) {
-        if (lower.startsWith("16")) return 0;
-        if (lower.startsWith("8"))  return 1;
-        if (lower.startsWith("4"))  return 2;
+        if (lower == "16'" || lower == "16") return 0;
+        if (lower == "8'"  || lower == "8")  return 1;
+        if (lower == "4'"  || lower == "4")  return 2;
         return std::clamp(t.getIntValue(), 0, 2);
     }
     if (s.k3ParamNum == 25) {
         for (int i = 0; i <= 6; ++i) {
             const auto disp = juce::String(k3::lfoShapeDisplayName(i)).toLowerCase();
-            if (lower == disp || lower.contains(disp.substring(2)))
+            if (lower == disp || lower == disp.substring(2).trim())
+                return i;
+        }
+        if (t.containsOnly("0123456789-+"))
+            return std::clamp(t.getIntValue(), 0, 6);
+        for (int i = 6; i >= 0; --i) {
+            const auto disp = juce::String(k3::lfoShapeDisplayName(i)).toLowerCase();
+            if (lower.contains(disp.substring(2).trim()))
                 return i;
         }
         const int n = t.getIntValue();
@@ -188,9 +202,16 @@ inline int parseSpecValue(const Spec& s, const juce::String& text) noexcept {
     if (s.k3ParamNum == 39) {
         if (lower == "off")
             return 0;
-        for (int i = 1; i <= 7; ++i) {
+        for (int i = 0; i <= 7; ++i) {
             const auto disp = juce::String(k3::chorusDisplayName(i)).toLowerCase();
-            if (lower == disp || lower.contains(disp.substring(2)))
+            if (lower == disp || (i > 0 && lower == disp.substring(2).trim()))
+                return i;
+        }
+        if (t.containsOnly("0123456789-+"))
+            return std::clamp(t.getIntValue(), 0, 7);
+        for (int i = 7; i >= 1; --i) {
+            const auto disp = juce::String(k3::chorusDisplayName(i)).toLowerCase();
+            if (lower.contains(disp.substring(2).trim()))
                 return i;
         }
         return std::clamp(t.getIntValue(), 0, 7);
@@ -238,7 +259,13 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.005f),
         0.85f,
         juce::AudioParameterFloatAttributes()
-            .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; })
+            .withStringFromValueFunction([](float v, int) {
+                const float pct = v * 100.0f;
+                return (std::abs(pct - std::round(pct)) < 0.05f
+                            ? juce::String(juce::roundToInt(pct))
+                            : juce::String(pct, 1))
+                     + "%";
+            })
             .withValueFromStringFunction([](const juce::String& txt) {
                 return std::clamp(txt.trim().trimCharactersAtEnd("% ").getFloatValue() * 0.01f, 0.0f, 1.0f);
             })));

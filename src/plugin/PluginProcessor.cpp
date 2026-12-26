@@ -604,6 +604,22 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     processIncomingMidiRt(midiMessages, romReady, rts);
     midiMessages.clear();
 
+    const auto curCcRev = midiCc_.revision();
+    if (curCcRev != rtLastCcRev_) {
+        rtLastCcRev_ = curCcRev;
+        auto sp = standalone_.patch();
+        for (size_t i = 0u; i < specs_.size(); ++i) {
+            const int mappedVal = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(rawParams_[i]))),
+                                             specs_[i].minVal, specs_[i].maxVal);
+            if (k3::getNativeParamValue(sp, specs_[i].k3ParamNum) != mappedVal) {
+                k3::setNativeParamValue(sp, specs_[i].k3ParamNum, mappedVal);
+                if (romReady)
+                    board_->queueHostParamChange(specs_[i].k3ParamNum, mappedVal);
+            }
+        }
+        standalone_.setPatch(sp);
+    }
+
     const int numSamples = buffer.getNumSamples();
     if (numSamples <= 0) {
         publishSnapshotRt(romReady);
@@ -674,7 +690,7 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     // Analog Unison Ensemble (2..12 voices, ZDF low-end center anchor)
-    const auto unisonParams = unisonRefs_.read();
+    const auto unisonParams = unisonRefs_.readWithCc(midiCc_);
     analogUnison_.process(outL, outR, numSamples, unisonParams);
 
     // Optional studio Post-FX Rack (bypassed by default)
@@ -1061,7 +1077,7 @@ void OpenAMK3Processor::publishSnapshotRt(bool romReady) noexcept {
     snap.peakR = limiter_.peakR();
     snap.limiterGrDb = limiter_.gainReductionDb();
     snap.limiterClipped = limiter_.clipped();
-    snap.panelVolume01 = (masterVolRaw_ != nullptr) ? masterVolRaw_->load(std::memory_order_relaxed) : 0.85f;
+    snap.panelVolume01 = (masterVolRaw_ != nullptr) ? midiCc_.valueFor(masterVolRaw_) : 0.85f;
 
     for (int i = 0; i < 256; ++i)
         snap.scope[static_cast<size_t>(i)] = rtScopeRing_[static_cast<size_t>((rtScopeWritePos_ + i) & 255)];
@@ -1133,7 +1149,7 @@ void OpenAMK3Processor::parameterChanged(const juce::String& paramID, float newV
 k3::K3Patch OpenAMK3Processor::buildPatchFromApvts() const noexcept {
     k3::K3Patch p = k3::makeInitPatch();
     for (size_t i = 0u; i < specs_.size(); ++i) {
-        const float raw = (rawParams_[i] != nullptr) ? rawParams_[i]->load(std::memory_order_relaxed) : float(specs_[i].defaultVal);
+        const float raw = (rawParams_[i] != nullptr) ? midiCc_.valueFor(rawParams_[i]) : float(specs_[i].defaultVal);
         const int v = std::clamp(static_cast<int>(std::lround(raw)), specs_[i].minVal, specs_[i].maxVal);
         k3::setNativeParamValue(p, specs_[i].k3ParamNum, v);
     }
@@ -1371,7 +1387,7 @@ bool OpenAMK3Processor::saveCurrentPatchToUserBank(const juce::String& patchName
         } else {
             targetFile = (userBank->sourceFile != juce::File())
                 ? userBank->sourceFile
-                : root.getChildFile(juce::File::createLegalFileName(userBank->name) + ".syx");
+                : root.getChildFile(suite::WavDragButton::sanitizeExportStem(userBank->name, "User_Bank") + ".syx");
             tonesToSave = userBank->tones;
             namesToSave = userBank->names;
             if (createNewSlot || userBank->id != currentBankId_) {
@@ -1433,12 +1449,12 @@ bool OpenAMK3Processor::saveCurrentPatchToUserBank(const juce::String& patchName
 }
 
 void OpenAMK3Processor::createUserBank(const juce::String& bankName) {
-    const auto clean = bankName.trim().isEmpty() ? juce::String("User Bank") : bankName.trim();
+    const auto stem = suite::WavDragButton::sanitizeExportStem(bankName, "User Bank");
     const auto root = userBanksRoot();
     root.createDirectory();
-    auto dst = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    auto dst = root.getChildFile(stem + ".syx");
     if (dst.existsAsFile())
-        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(clean), ".syx", true);
+        dst = root.getNonexistentChildFile(stem, ".syx", true);
 
     std::array<k3::RawTone, k3::kTonesPerBank> tones{};
     std::array<juce::String, k3::kTonesPerBank> names{};
@@ -1492,7 +1508,7 @@ void OpenAMK3Processor::renameUserBank(const juce::String& bankId, const juce::S
 
     const auto root = oldFile.existsAsFile() ? oldFile.getParentDirectory() : userBanksRoot();
     root.createDirectory();
-    const auto newFile = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    const auto newFile = root.getChildFile(suite::WavDragButton::sanitizeExportStem(clean, "User Bank") + ".syx");
     const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
     if (newFile.replaceWithData(syx.data(), syx.size())) {
         writeSidecarNamesFile(newFile, names);
@@ -1536,9 +1552,10 @@ void OpenAMK3Processor::duplicateUserBank(const juce::String& bankId) {
 
     const auto root = userBanksRoot();
     root.createDirectory();
-    auto dst = root.getChildFile(juce::File::createLegalFileName(baseName) + ".syx");
+    const auto stem = suite::WavDragButton::sanitizeExportStem(baseName, "User Bank Copy");
+    auto dst = root.getChildFile(stem + ".syx");
     if (dst.existsAsFile())
-        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(baseName), ".syx", true);
+        dst = root.getNonexistentChildFile(stem, ".syx", true);
 
     const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
     dst.replaceWithData(syx.data(), syx.size());
@@ -1961,7 +1978,7 @@ bool OpenAMK3Processor::exportUserBanksZip(const juce::File& zipFile) const {
         for (const auto& b : banks_) {
             if (b.kind != suite::BankKind::User)
                 continue;
-            const auto legal = juce::File::createLegalFileName(b.name);
+            const auto legal = suite::WavDragButton::sanitizeExportStem(b.name, "User_Bank");
             const auto syx = k3::buildBankSysex(b.tones, b.hasHarmonics ? &b.harmonics : nullptr, false, 0);
             memFiles.emplace_back("UserBanks/" + legal + ".syx", juce::MemoryBlock(syx.data(), syx.size()));
 
@@ -1975,7 +1992,7 @@ bool OpenAMK3Processor::exportUserBanksZip(const juce::File& zipFile) const {
         if (memFiles.empty()) {
             const auto raw = k3::packTone(buildPatchFromApvts());
             const auto syx = k3::buildSingleToneSysex(raw, std::clamp(currentPatchIdx_.load(), 0, 49), 0);
-            const auto legal = juce::File::createLegalFileName(currentPatchName_.isEmpty() ? "K3_Tone" : currentPatchName_);
+            const auto legal = suite::WavDragButton::sanitizeExportStem(currentPatchName_, "K3_Tone");
             memFiles.emplace_back("UserBanks/" + legal + ".syx", juce::MemoryBlock(syx.data(), syx.size()));
         }
     }
@@ -2034,7 +2051,7 @@ juce::File OpenAMK3Processor::renderPreviewWavFile() {
 
     suite::AnalogUnisonEnsemble previewUnison;
     previewUnison.prepare(kSr);
-    const auto unisonParams = unisonRefs_.read();
+    const auto unisonParams = unisonRefs_.readWithCc(midiCc_);
 
     juce::AudioBuffer<float> buf(2, kTotalFrames);
     buf.clear();
@@ -2070,11 +2087,11 @@ juce::File OpenAMK3Processor::renderPreviewWavFile() {
         outR[i] *= env;
     }
 
-    const auto safeName = juce::File::createLegalFileName(currentDisplayPatchName().trim());
+    const auto safeName = suite::WavDragButton::sanitizeExportStem(currentDisplayPatchName(), "Preview");
     const auto outDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
                             .getChildFile("OpenAM-K3-Previews");
     outDir.createDirectory();
-    const auto wavFile = outDir.getChildFile("OpenAM-K3_" + (safeName.isEmpty() ? "Preview" : safeName) + ".wav");
+    const auto wavFile = outDir.getChildFile("OpenAM-K3_" + safeName + ".wav");
     if (wavFile.existsAsFile())
         wavFile.deleteFile();
 

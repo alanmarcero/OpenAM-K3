@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #define K3_CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::abort(); } } while (0)
@@ -391,6 +392,154 @@ int main() {
             K3_CHECK(proc.exportUserBanksZip(zipOut) && zipOut.existsAsFile() && zipOut.getSize() > 256);
             proc.renameUserBank(createdBankId, "K3 Vault Renamed");
             proc.deleteUserBank(proc.currentBankId());
+        }
+
+        // 9. Wave 3: 100% All-Parameter getValueForText(getText(norm)) 1-Step Round-Trip + Bare Unitless Inputs
+        {
+            for (auto* rawP : proc.getParameters()) {
+                auto* rp = dynamic_cast<juce::RangedAudioParameter*>(rawP);
+                if (rp == nullptr)
+                    continue;
+                if (auto* ip = dynamic_cast<juce::AudioParameterInt*>(rp)) {
+                    const auto ir = ip->getRange();
+                    const float stepTol = 0.5f / static_cast<float>(std::max(1, ir.getEnd() - ir.getStart()));
+                    // Sweep EVERY single discrete integer step across all 38 K3 integer parameters (including "5 Square +/-"!)
+                    for (int v = ir.getStart(); v <= ir.getEnd(); ++v) {
+                        const float norm = std::clamp(rp->convertTo0to1(static_cast<float>(v)), 0.0f, 1.0f);
+                        const juce::String txt = rp->getText(norm, 64);
+                        const float parsedNorm = MidiCcMapping::parseParameterTextToNormalized(*rp, txt);
+                        K3_CHECK(std::isfinite(parsedNorm) && std::abs(parsedNorm - norm) <= stepTol + 1e-4f);
+                    }
+                    continue;
+                }
+                const auto rng = rp->getNormalisableRange();
+                const float zeroNorm = (rng.start < 0.0f && rng.end > 0.0f)
+                    ? std::clamp(rp->convertTo0to1(0.0f), 0.0f, 1.0f)
+                    : 0.5f;
+                const float probes[5] = {0.0f, rp->getDefaultValue(), 0.5f, zeroNorm, 1.0f};
+                const float steps = (rng.interval > 0.0f) ? std::round((rng.end - rng.start) / rng.interval) : 1000.0f;
+                const float stepTol = 1.001f / std::max(1.0f, steps);
+                for (float probe : probes) {
+                    const float snappedPlain = rng.snapToLegalValue(rng.convertFrom0to1(std::clamp(probe, 0.0f, 1.0f)));
+                    const float snappedNorm = std::clamp(rng.convertTo0to1(snappedPlain), 0.0f, 1.0f);
+                    const juce::String txt = rp->getText(snappedNorm, 64);
+                    const float parsedNorm = MidiCcMapping::parseParameterTextToNormalized(*rp, txt);
+                    const float parsedSnapped = std::clamp(
+                        rng.convertTo0to1(rng.snapToLegalValue(rng.convertFrom0to1(parsedNorm))), 0.0f, 1.0f);
+                    K3_CHECK(std::isfinite(parsedNorm) && std::abs(parsedSnapped - snappedNorm) <= stepTol + 1e-5f);
+                }
+            }
+
+            // Bare unitless inputs ("0", "-6", "+12", "50", "1") + LFO shape "5 Square +/-" round-trip
+            K3_CHECK(proc.midiCc().applyTextValue("lfo_shape", "5 Square +/-")
+                     && proc.midiCc().formattedValueFor("lfo_shape") == "5 Square +/-");
+            K3_CHECK(proc.midiCc().applyTextValue("osc2_coarse", "-6")
+                     && proc.midiCc().formattedValueFor("osc2_coarse") == "-6 st");
+            K3_CHECK(proc.midiCc().applyTextValue("osc2_coarse", "+12")
+                     && proc.midiCc().formattedValueFor("osc2_coarse") == "+12 st");
+            K3_CHECK(proc.midiCc().applyTextValue("osc2_coarse", "0")
+                     && proc.midiCc().formattedValueFor("osc2_coarse") == "0 st");
+            K3_CHECK(proc.midiCc().applyTextValue("balance", "0")
+                     && proc.midiCc().formattedValueFor("balance") == "0");
+            K3_CHECK(proc.midiCc().applyTextValue(k3_params::kMasterVolId, "50")
+                     && proc.midiCc().formattedValueFor(k3_params::kMasterVolId) == "50%");
+            K3_CHECK(proc.midiCc().applyTextValue(k3_params::kMasterVolId, "1")
+                     && proc.midiCc().formattedValueFor(k3_params::kMasterVolId) == "1%");
+            proc.midiCc().resetParamToDefault(k3_params::kMasterVolId);
+            proc.selectBankPatch("k3_alan_m_a", 0);
+        }
+
+        // 10. Wave 3: "Reset to Default" clears active MIDI CC override & updates K3 DSP even when host == default
+        if (auto* cutP = dynamic_cast<juce::RangedAudioParameter*>(proc.apvts().getParameter("vcf_cutoff"))) {
+            const float defNorm = cutP->getDefaultValue();
+            const int defVal = static_cast<int>(std::lround(cutP->convertFrom0to1(defNorm)));
+            cutP->setValueNotifyingHost(defNorm);
+            juce::AudioBuffer<float> zeroBuf(2, 0);
+            juce::MidiBuffer ccMidi;
+            proc.midiCc().assignCc("vcf_cutoff", 74);
+            ccMidi.addEvent(juce::MidiMessage::controllerEvent(1, 74, 127), 0);
+            proc.processBlock(zeroBuf, ccMidi);
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == 99 && proc.buildPatchFromApvts().vcfCutoff == 99);
+
+            const auto revBefore = proc.midiCc().revision();
+            proc.midiCc().resetParamToDefault("vcf_cutoff");
+            K3_CHECK(proc.midiCc().revision() != revBefore && proc.buildPatchFromApvts().vcfCutoff == defVal);
+            juce::MidiBuffer emptyM;
+            proc.processBlock(zeroBuf, emptyM);
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == defVal);
+            proc.midiCc().assignCc("vcf_cutoff", -1);
+        }
+
+        // 11. Wave 3: Adversarial Patch/Bank Names, Filename Sanitization & PatchBrowser 0-Result + Esc Clear
+        {
+            proc.createUserBank(": * ? \" /");
+            const auto advBankId = proc.currentBankId();
+            K3_CHECK(advBankId != "k3_alan_m_a" && advBankId != "k3_alan_m_b");
+            K3_CHECK(proc.saveCurrentPatchToUserBank("   ", "Brass", false, advBankId));
+            K3_CHECK(proc.currentDisplayPatchName().trim().isNotEmpty());
+            const juce::String advName = "Lead / Bass : * ? \"A>B\" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_64CH";
+            K3_CHECK(proc.saveCurrentPatchToUserBank(advName, "Lead", true, advBankId));
+            const auto wavAdv = proc.renderPreviewWavFile();
+            K3_CHECK(wavAdv.existsAsFile() && !wavAdv.getFileName().startsWithChar('.'));
+            wavAdv.deleteFile();
+            proc.deleteUserBank(advBankId);
+
+            editor->openPatchBrowser();
+            auto* pb = editor->patchBrowser();
+            K3_CHECK(pb != nullptr && editor->isPatchBrowserOpen());
+            pb->setSearchText("__no_such_k3_patch_xyz__");
+            K3_CHECK(pb->filteredPatches().empty());
+            K3_CHECK(pb->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)));
+            K3_CHECK(editor->isPatchBrowserOpen() && pb->searchText().isEmpty() && !pb->filteredPatches().empty());
+            K3_CHECK(pb->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !editor->isPatchBrowserOpen());
+        }
+
+        // 12. Wave 3: Concurrent processBlock + MIDI/CC + Rapid 0.5x..2.0x Resize, Additive Deck & Overlay Stress
+        {
+            std::atomic<bool> stopAudio{false};
+            std::atomic<bool> audioFinite{true};
+            std::thread audioThread([&]() {
+                juce::AudioBuffer<float> abuf(2, 128);
+                int step = 0;
+                while (!stopAudio.load(std::memory_order_relaxed)) {
+                    juce::MidiBuffer midi;
+                    if (step % 6 == 0)
+                        midi.addEvent(juce::MidiMessage::noteOn(1, 48 + (step % 24), uint8_t(104)), 0);
+                    if (step % 6 == 3)
+                        midi.addEvent(juce::MidiMessage::noteOff(1, 48 + ((step - 3) % 24)), 64);
+                    midi.addEvent(juce::MidiMessage::controllerEvent(1, 1, (step * 9) & 127), 16);
+                    midi.addEvent(juce::MidiMessage::controllerEvent(1, 74, (step * 15) & 127), 32);
+                    abuf.clear();
+                    proc.processBlock(abuf, midi);
+                    for (int ch = 0; ch < 2; ++ch) {
+                        const float* d = abuf.getReadPointer(ch);
+                        for (int i = 0; i < 128; ++i) {
+                            if (!std::isfinite(d[i]))
+                                audioFinite.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                    ++step;
+                }
+            });
+
+            static constexpr float kScales[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 0.85f, 1.0f};
+            for (int iter = 0; iter < 3; ++iter) {
+                for (float sc : kScales) {
+                    editor->setZoomScale(sc);
+                    editor->setAdditiveExpanded((iter % 2) == 0);
+                    editor->setKeybedVisible((iter % 2) == 1);
+                    editor->openPatchBrowser();
+                    editor->refreshFromProcessorNow();
+                    editor->closePatchBrowser();
+                    editor->openSettingsDialog(iter % 4);
+                    editor->closeSettingsDialog();
+                }
+            }
+            editor->setKeybedVisible(true);
+            editor->setZoomScale(1.0f);
+            stopAudio.store(true, std::memory_order_relaxed);
+            audioThread.join();
+            K3_CHECK(audioFinite.load());
         }
 
         const auto romZip = k3_test::findK3RomZipPath();

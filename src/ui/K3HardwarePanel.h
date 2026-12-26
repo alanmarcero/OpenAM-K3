@@ -82,6 +82,8 @@ private:
 
     struct GuardedSlider final : juce::Slider {
         std::function<void(const juce::MouseEvent&)> onContextMenu;
+        std::function<bool()> isLocked;
+        std::function<void()> onResetDefault;
         void mouseDown(const juce::MouseEvent& e) override {
             menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
             if (menuGesture_) {
@@ -89,15 +91,30 @@ private:
                     onContextMenu(e);
                 return;
             }
+            if (isLocked && isLocked())
+                return;
+            if ((e.mods.isCommandDown() || e.mods.isCtrlDown()) && onResetDefault) {
+                onResetDefault();
+                return;
+            }
             juce::Slider::mouseDown(e);
         }
         void mouseDrag(const juce::MouseEvent& e) override {
-            if (!menuGesture_)
+            if (!menuGesture_ && !(isLocked && isLocked()))
                 juce::Slider::mouseDrag(e);
         }
         void mouseUp(const juce::MouseEvent& e) override {
             if (!menuGesture_)
                 juce::Slider::mouseUp(e);
+        }
+        void mouseDoubleClick(const juce::MouseEvent& e) override {
+            if (e.mods.isPopupMenu() || e.mods.isAltDown() || (isLocked && isLocked()))
+                return;
+            if (onResetDefault) {
+                onResetDefault();
+                return;
+            }
+            juce::Slider::mouseDoubleClick(e);
         }
         bool menuGesture_ = false;
     };
