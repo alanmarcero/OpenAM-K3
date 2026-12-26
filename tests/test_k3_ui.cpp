@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "DumpPath.h"
+#include "plugin/PluginEditor.h"
+#include "plugin/PluginProcessor.h"
+
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <vector>
+
+#define K3_CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::abort(); } } while (0)
+
+namespace {
+
+// Recursively verify zero sibling bounding-box overlaps across the entire visible component tree.
+void auditNoSiblingOverlaps(const juce::Component& parent, int& checkedPairs) {
+    std::vector<const juce::Component*> vis;
+    for (int i = 0; i < parent.getNumChildComponents(); ++i) {
+        const auto* c = parent.getChildComponent(i);
+        if (c != nullptr && c->isVisible() && !c->getBounds().isEmpty())
+            vis.push_back(c);
+    }
+
+    for (size_t i = 0; i < vis.size(); ++i) {
+        for (size_t j = i + 1; j < vis.size(); ++j) {
+            ++checkedPairs;
+            const auto inter = vis[i]->getBounds().getIntersection(vis[j]->getBounds());
+            if (!inter.isEmpty()) {
+                std::fprintf(stderr,
+                             "OVERLAP inside '%s': '%s' (%d,%d %dx%d) vs '%s' (%d,%d %dx%d)\n",
+                             parent.getTitle().toRawUTF8(),
+                             vis[i]->getTitle().toRawUTF8(),
+                             vis[i]->getX(), vis[i]->getY(), vis[i]->getWidth(), vis[i]->getHeight(),
+                             vis[j]->getTitle().toRawUTF8(),
+                             vis[j]->getX(), vis[j]->getY(), vis[j]->getWidth(), vis[j]->getHeight());
+                K3_CHECK(false);
+            }
+        }
+    }
+
+    for (const auto* c : vis) {
+        // Skip internal sub-children of JUCE ComboBox / Slider
+        if (dynamic_cast<const juce::ComboBox*>(c) != nullptr
+            || dynamic_cast<const juce::Slider*>(c) != nullptr) {
+            continue;
+        }
+        auditNoSiblingOverlaps(*c, checkedPairs);
+    }
+}
+
+// Recursively verify every visible TooltipClient leaf control exposes a non-empty tooltip.
+void auditTooltipsRecursive(juce::Component& comp, int& tooltipCount) {
+    if (!comp.isVisible())
+        return;
+
+    if (auto* tc = dynamic_cast<juce::TooltipClient*>(&comp)) {
+        // AnalogUnisonStrip computes per-item tooltips dynamically on mouse hover; we also set a base title/tooltip
+        if (dynamic_cast<suite::AnalogUnisonStrip*>(&comp) == nullptr) {
+            const auto tip = tc->getTooltip().trim();
+            if (tip.isEmpty()) {
+                std::fprintf(stderr, "EMPTY TOOLTIP on visible control: '%s'\n", comp.getTitle().toRawUTF8());
+                K3_CHECK(false);
+            }
+            ++tooltipCount;
+        }
+    }
+
+    if (dynamic_cast<juce::ComboBox*>(&comp) != nullptr
+        || dynamic_cast<juce::Slider*>(&comp) != nullptr) {
+        return;
+    }
+
+    for (int i = 0; i < comp.getNumChildComponents(); ++i) {
+        if (auto* child = comp.getChildComponent(i))
+            auditTooltipsRecursive(*child, tooltipCount);
+    }
+}
+
+// Verify SUITE-039: synthetic right-click / Alt-click never activates GuardedButton::onClick.
+void auditMenuClickGuard() {
+    k3_ui::GuardedButton btn("TEST");
+    btn.setBounds(0, 0, 80, 24);
+    int leftClicks = 0;
+    int contextMenus = 0;
+    btn.onClick = [&]() { ++leftClicks; };
+    btn.onContextMenu = [&](const juce::MouseEvent&) { ++contextMenus; };
+
+    auto src = juce::Desktop::getInstance().getMainMouseSource();
+    const juce::MouseEvent rightDown(src, {10.0f, 10.0f}, juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier),
+                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
+                                     {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
+    btn.mouseDown(rightDown);
+    btn.mouseUp(rightDown);
+    K3_CHECK(leftClicks == 0);
+    K3_CHECK(contextMenus == 1);
+
+    const juce::MouseEvent altDown(src, {10.0f, 10.0f},
+                                   juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::altModifier),
+                                   0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
+                                   {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
+    btn.mouseDown(altDown);
+    btn.mouseUp(altDown);
+    K3_CHECK(leftClicks == 0);
+    K3_CHECK(contextMenus == 2);
+}
+
+} // namespace
+
+int main() {
+    juce::ScopedJuceInitialiser_GUI juceInit;
+
+    juce::TemporaryFile tempDir;
+    tempDir.getFile().createDirectory();
+
+    k3_plugin::ProcessorOptions opts;
+    opts.disableRomAutoDiscovery = true;
+    opts.disableLastSession = true;
+    opts.isolatedDataDir = tempDir.getFile();
+
+    k3_plugin::OpenAMK3Processor proc(opts);
+    proc.prepareToPlay(48000.0, 256);
+
+    // 1. Cold-boot into Alan M Bank A slot 01 ("01 LD 01A 3-01 Uni")
+    K3_CHECK(proc.currentBankId() == "k3_alan_m_a");
+    K3_CHECK(proc.currentPatchIndex() == 0);
+    K3_CHECK(proc.currentDisplayPatchName().startsWith("01 "));
+    K3_CHECK(!proc.isRomLoaded());
+
+    // 2. SUITE-007: Zero-sample MIDI block must NOT drop Note On or CC 120!
+    {
+        juce::AudioBuffer<float> zeroBuf(2, 0);
+        juce::MidiBuffer midiOn;
+        midiOn.addEvent(juce::MidiMessage::noteOn(1, 60, uint8_t(110)), 0);
+        proc.processBlock(zeroBuf, midiOn);
+
+        juce::AudioBuffer<float> audioBuf(2, 512);
+        juce::MidiBuffer emptyMidi;
+        proc.processBlock(audioBuf, emptyMidi);
+        K3_CHECK(audioBuf.getRMSLevel(0, 0, 512) > 0.005f);
+
+        // Zero-sample CC 120 All Sound Off
+        juce::MidiBuffer midiOff;
+        midiOff.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+        proc.processBlock(zeroBuf, midiOff);
+
+        audioBuf.clear();
+        proc.processBlock(audioBuf, emptyMidi);
+        K3_CHECK(audioBuf.getRMSLevel(0, 0, 512) < 1e-4f);
+    }
+
+    // 3. Editor construction: SUITE-035 immediate toolbar patch display + bounds/tooltip audit
+    std::unique_ptr<k3_plugin::OpenAMK3Editor> editor(
+        static_cast<k3_plugin::OpenAMK3Editor*>(proc.createEditor()));
+    K3_CHECK(editor->getWidth() == 1180);
+    K3_CHECK(editor->getHeight() == 760);
+
+    // Verify toolbar patch button immediately shows cold-boot patch title before any timer callback
+    bool foundPatchBtn = false;
+    for (int i = 0; i < editor->toolbar().getNumChildComponents(); ++i) {
+        if (auto* tb = dynamic_cast<juce::TextButton*>(editor->toolbar().getChildComponent(i))) {
+            if (tb->getTitle() == "Patch Browser") {
+                foundPatchBtn = true;
+                K3_CHECK(tb->getButtonText().contains("01 LD 01A 3-01 Uni"));
+            }
+        }
+    }
+    K3_CHECK(foundPatchBtn);
+
+    // Audit zero overlaps & 100% tooltips in standard 1180x760 mode
+    int checkedStandard = 0;
+    int tipsStandard = 0;
+    auditNoSiblingOverlaps(editor->stageComponent(), checkedStandard);
+    auditTooltipsRecursive(editor->stageComponent(), tipsStandard);
+    K3_CHECK(checkedStandard > 100);
+    K3_CHECK(tipsStandard >= 70);
+
+    // Expand Additive Harmonics Deck -> 1180x940 and re-audit zero overlaps & 100% tooltips
+    editor->setAdditiveExpanded(true);
+    K3_CHECK(editor->getWidth() == 1180);
+    K3_CHECK(editor->getHeight() == 940);
+    int checkedExpanded = 0;
+    int tipsExpanded = 0;
+    auditNoSiblingOverlaps(editor->stageComponent(), checkedExpanded);
+    auditTooltipsRecursive(editor->stageComponent(), tipsExpanded);
+    K3_CHECK(checkedExpanded > checkedStandard);
+    K3_CHECK(tipsExpanded > tipsStandard);
+
+    // 4. SUITE-039 menu-click guard
+    auditMenuClickGuard();
+
+    // 5. SUITE-040 Drag WAV preview export
+    {
+        const juce::File wav = proc.renderPreviewWavFile();
+        K3_CHECK(wav.existsAsFile());
+        K3_CHECK(wav.getSize() > 80000);
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wav));
+        K3_CHECK(reader != nullptr);
+        K3_CHECK(reader->numChannels == 2u);
+        K3_CHECK(reader->lengthInSamples > 40000);
+        wav.deleteFile();
+    }
+
+    // 6. State save/restore + Undo/Redo + A/B Compare + Live 5-ROM Hot-Swap
+    {
+        if (auto* cutoff = proc.apvts().getParameter("vcf_cutoff")) {
+            cutoff->beginChangeGesture();
+            cutoff->setValueNotifyingHost(cutoff->convertTo0to1(25.0f));
+            cutoff->endChangeGesture();
+            proc.pushUndoSnapshot("vcf_cutoff");
+        }
+        K3_CHECK(proc.buildPatchFromApvts().vcfCutoff == 25);
+
+        juce::MemoryBlock stateBlob;
+        proc.getStateInformation(stateBlob);
+        K3_CHECK(stateBlob.getSize() > 64u);
+
+        proc.undoEdit();
+        K3_CHECK(proc.buildPatchFromApvts().vcfCutoff != 25);
+        proc.redoEdit();
+        K3_CHECK(proc.buildPatchFromApvts().vcfCutoff == 25);
+
+        proc.loadInitPatch();
+        proc.setStateInformation(stateBlob.getData(), static_cast<int>(stateBlob.getSize()));
+        K3_CHECK(proc.buildPatchFromApvts().vcfCutoff == 25);
+
+        const auto romZip = k3_test::findK3RomZipPath();
+        if (!romZip.empty()) {
+            juce::String msg;
+            K3_CHECK(proc.loadRomFileOrDir(juce::File(romZip), msg));
+            K3_CHECK(proc.isRomLoaded());
+            editor->refreshFromProcessorNow();
+
+            juce::AudioBuffer<float> hwBuf(2, 2048);
+            juce::MidiBuffer midi;
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, uint8_t(112)), 0);
+            proc.processBlock(hwBuf, midi);
+            K3_CHECK(hwBuf.getRMSLevel(0, 0, 2048) > 0.002f);
+
+            juce::MidiBuffer cc120;
+            cc120.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+            proc.processBlock(hwBuf, cc120);
+            hwBuf.clear();
+            juce::MidiBuffer empty;
+            proc.processBlock(hwBuf, empty);
+            K3_CHECK(hwBuf.getRMSLevel(0, 0, 2048) < 0.002f);
+        }
+    }
+
+    editor.reset();
+    tempDir.getFile().deleteRecursively();
+    std::printf("[PASS] test_k3_ui (checked %d sibling pairs, %d tooltips)\n", checkedExpanded, tipsExpanded);
+    return 0;
+}

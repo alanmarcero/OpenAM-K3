@@ -1,0 +1,16 @@
+# Changelog
+
+## v1.0.0 — Initial Release
+
+- **Cycle-Accurate 1986 K3 / K3m Hardware Motherboard Emulation (`src/hw/`)**:
+  - 12.000 MHz 8031 (`Cpu8051`) executing `6P-16` firmware with Timer 0 `333.33 Hz` control/LED ISR and `31,250`-baud Timer 1 UART MIDI.
+  - 6-voice `41.667 kHz` Digital Wave ASIC decoding `6P-12` dyadic 6-mipmap octave tables, `6P-09` / `6P-10` Wave ROMs, `6P-11` 3-bit linear interpolator PROM, and live 1 KB User Additive Wave RAM (`0xA800` / `0xB000`).
+  - 23-channel 12-bit DAC S&H demux feeding 6 per-voice Newton-Raphson **SSM2044** 4-pole analog low-pass filters, 1-pole OTA Low-Cut HPF, **BA6110** VCA, and 7-mode **MN3009** Stereo BBD Chorus / Ensemble.
+- **Zero-ROM Clean-Room Standalone Synthesis Engine (`src/dsp/`)**:
+  - Mathematical 6-mipmap harmonic synthesis of all 31 cyclic digital waves, full 128-harmonic DFT User Additive Wave (#32), and Analog White Noise (#33) with up to 12-voice polyphony.
+- **SysEx & 100-Patch Bundled Library (`src/sysex/`, `presets/`)**:
+  - Authentic sign-magnitude & high-nibble-first K3 Single Tone, Additive Wave, and 50-Tone Bulk Bank `.syx` import/export.
+  - Bundled **Alan M Bank A** (50 patches + User Wave) and **Alan M Bank B** (50 patches + User Wave).
+- **Hybrid 1986 Hardware + Studio Programmer + Additive Drawbar UI (`src/ui/`, `src/plugin/`)**:
+  - `1180 x 760` Hardware + 39-knob Studio Programmer + Live Phosphor Oscilloscope + 61-key Velocity/Aftertouch Keyboard, expanding to `1180 x 940` with the interactive 128-Harmonic User Additive Drawbar Deck.
+  - Integrated OpenAM Suite toolbar, 3-pane Patch Browser, Analog Unison Ensemble (`2..12` voices), Drag-to-DAW WAV preview, MIDI CC Learn, Parameter Lock, A/B Compare, Coalesced Undo/Redo, and Extended Settings.
