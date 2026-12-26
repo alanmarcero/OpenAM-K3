@@ -135,7 +135,9 @@ public:
     bool importSysexFile(const juce::File& file, juce::String& outMessage, bool toCartridge = false);
     bool exportCurrentPatchSysex(const juce::File& file) const;
     bool exportCurrentBankSysex(const juce::File& file) const;
+    bool exportBankByIdSysex(const juce::String& bankId, const juce::File& file) const;
     bool exportAdditiveWaveSysex(const juce::File& file) const;
+    bool exportUserBanksZip(const juce::File& zipFile) const;
     bool backupSram(const juce::File& file) const;
     bool restoreSram(const juce::File& file);
 
@@ -147,7 +149,19 @@ public:
     void loadInitPatch();
     void loadMutatedPatch(float amount01);
     void revertCurrentPatch();
-    bool saveCurrentPatchToUserBank(const juce::String& patchName, const juce::String& category, bool createNewSlot);
+    bool saveCurrentPatchToUserBank(const juce::String& patchName,
+                                    const juce::String& category,
+                                    bool createNewSlot,
+                                    const juce::String& preferredBankId = {});
+    void createUserBank(const juce::String& bankName);
+    void renameUserBank(const juce::String& bankId, const juce::String& newName);
+    void duplicateUserBank(const juce::String& bankId);
+    void deleteUserBank(const juce::String& bankId);
+    void renameUserPatch(const juce::String& bankId, int slotIndex, const juce::String& newName);
+    void duplicateUserPatch(const juce::String& bankId, int slotIndex);
+    void deleteUserPatch(const juce::String& bankId, int slotIndex);
+    void copyPatchToClipboard();
+    void pastePatchFromClipboard();
     void rescanUserBanks();
 
     // Drag-to-DAW rendered WAV preview (SUITE-040)
@@ -161,6 +175,10 @@ public:
 
     void applyExtendedSettings(const suite::ExtendedSettings& s);
     void saveDefaultSettings();
+    bool loadScalaFile(const juce::File& file, juce::String& outError);
+    bool loadKbmFile(const juce::File& file, juce::String& outError);
+    bool loadTunFile(const juce::File& file, juce::String& outError);
+    void resetTuningTo12Tet();
     void selectAbSlot(int slot);
     void copyAbSlot();
     int activeAbSlot() const noexcept { return abSlots_.activeSlot(); }
@@ -229,6 +247,7 @@ private:
         juce::String name;
         suite::BankKind kind = suite::BankKind::Factory;
         bool readOnly = true;
+        bool fromDiskScan = false;
         juce::File sourceFile;
         std::array<k3::RawTone, k3::kTonesPerBank> tones{};
         std::array<juce::String, k3::kTonesPerBank> names{};
@@ -254,6 +273,8 @@ private:
     juce::MemoryBlock capturePatchBlock() const;
     void applyPatchBlock(const juce::MemoryBlock& mb);
     void pushRtSettings() noexcept;
+    void rebuildCustomTuningTable();
+    void clearActiveNoteMapRt() noexcept;
     void updateReportedLatency();
     const StoredBank* findBank(const juce::String& id) const noexcept;
     StoredBank* findBankMut(const juce::String& id) noexcept;
@@ -280,6 +301,8 @@ private:
     suite::SpscRing<UiCmd, 256> uiQueue_;
     suite::TripleBuffer<UiSnapshot> snapshotBuf_;
     suite::TripleBuffer<suite::RtSettings> rtSettingsBuf_;
+    suite::TripleBuffer<std::array<double, 128>> rtTuningHzBuf_;
+    std::atomic<bool> hasCustomTuning_{false};
 
     std::vector<k3_params::Spec> specs_;
     std::vector<std::atomic<float>*> rawParams_;
@@ -289,9 +312,15 @@ private:
     mutable std::mutex bankMutex_;
     std::vector<StoredBank> banks_;
     juce::String currentBankId_{"k3_alan_m_a"};
+    juce::String lastInternalBankId_{"k3_alan_m_a"};
+    juce::String lastCartridgeBankId_{"k3_alan_m_b"};
     juce::String currentPatchName_{"01 Prism Brass"};
     k3::RawTone cleanSlotRaw_{};
     k3::AdditiveHarmonics currentHarmonics_ = k3::makeDefaultAdditiveHarmonics();
+    k3::K3Patch clipboardPatch_ = k3::makeInitPatch();
+    k3::AdditiveHarmonics clipboardHarmonics_ = k3::makeDefaultAdditiveHarmonics();
+    juce::String clipboardPatchName_;
+    bool hasClipboardPatch_ = false;
 
     std::atomic<int> currentPatchIdx_{0};
     std::atomic<int> activeParamNum_{10};
@@ -301,6 +330,8 @@ private:
     std::atomic<bool> keybedVisible_{true};
     std::atomic<bool> suppressParamListener_{false};
     std::atomic<bool> patchDirty_{false};
+    std::atomic<int> pendingMidiBankMsb_{-1};
+    std::atomic<int> pendingMidiBankLsb_{-1};
     std::atomic<int> pendingMidiProgram_{-1};
 
     mutable std::mutex metaMutex_;
@@ -314,12 +345,17 @@ private:
     double sampleRate_ = 48000.0;
     uint64_t rtHeldLo_ = 0u;
     uint64_t rtHeldHi_ = 0u;
+    std::array<std::array<int8_t, 128>, 16> rtActiveNoteMap_{};
+    std::array<double, 128> rtMtsHz_{};
     int rtPitchBend14_ = 8192;
     int rtModWheel7_ = 0;
+    int rtBankMsb_ = 0;
+    int rtBankLsb_ = 0;
     int rtMidiActivityHold_ = 0;
     float rtPanelVolSmooth_ = 0.85f;
     bool bypassReleased_ = false;
     bool freezeScopeForShot_ = false;
+    int rtScopeDecim_ = 0;
     std::array<float, 256> rtScopeRing_{};
     int rtScopeWritePos_ = 0;
     int rtLastFwTone_ = 1;

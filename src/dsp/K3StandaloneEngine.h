@@ -44,6 +44,7 @@ public:
     void setVoiceSpread(float spread01) noexcept { voiceSpread_ = std::clamp(spread01, 0.0f, 1.0f); }
     void setNoteFrequencyTable(const std::array<double, 128>* customHz) noexcept { customNoteHz_ = customHz; }
     void setMasterTuneRatio(double ratio) noexcept { masterTuneRatio_ = std::clamp(ratio, 0.5, 2.0); }
+    void setPitchBendRangeOverride(int semitones) noexcept { pitchBendOverride_ = std::clamp(semitones, 0, 48); }
 
     void noteOn(int midiNote, int velocity7) noexcept;
     void noteOff(int midiNote) noexcept;
@@ -149,6 +150,7 @@ private:
     float vintageDrift_ = 0.25f;
     float voiceSpread_ = 0.0f;
     double masterTuneRatio_ = 1.0;
+    int pitchBendOverride_ = 0;
     const std::array<double, 128>* customNoteHz_ = nullptr;
 
     OtaHighPassFilter busHpf_;

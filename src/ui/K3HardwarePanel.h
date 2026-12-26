@@ -131,6 +131,8 @@ private:
     int activeBank0to4_ = 0;
     int activeTone0to9_ = 0;
     int activeParamNum_ = 10;
+    int panelVolPct_ = 85;
+    int chorusMode_ = 1;
     bool cartActive_ = false;
     bool portaActive_ = false;
     bool soloActive_ = false;

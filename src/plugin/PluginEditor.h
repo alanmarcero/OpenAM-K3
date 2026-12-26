@@ -91,21 +91,29 @@ private:
         juce::String text_{"STANDALONE DSP"};
     };
 
+    class UtilityLaf final : public juce::LookAndFeel_V4 {
+    public:
+        void drawButtonText(juce::Graphics& g, juce::TextButton& b, bool hover, bool down) override;
+    };
+
     void timerCallback() override;
     void layoutStage();
     void updateWindowBounds(float desiredScale);
     void paintStageBackground(juce::Graphics& g) const;
     void showStatusToast(const juce::String& msg);
     void releaseAllQwertyNotes();
+    juce::String buildHoveredParamSummary() const;
 
     void browseLoadRom();
     void browseImportSysex(bool toCartridge = false);
     void browseSaveSysex();
+    void browseExportBankById(const juce::String& bankId);
+    void browseExportZipPack();
     void browseBackupSram();
     void browseRestoreSram();
 
     OpenAMK3Processor& proc_;
-    juce::LookAndFeel_V4 utilityLaf_;
+    UtilityLaf utilityLaf_;
     Stage stage_;
     suite::SuiteToolbar toolbar_;
 
@@ -114,7 +122,7 @@ private:
     k3_ui::GuardedButton importSyxBtn_{"IMPORT .SYX"};
     k3_ui::GuardedButton saveSyxBtn_{"SAVE .SYX"};
     k3_ui::GuardedButton dacBtn_{"8-BIT DAC: ON"};
-    k3_ui::GuardedButton additiveToggleBtn_{"ADDITIVE DECK v"};
+    k3_ui::GuardedButton additiveToggleBtn_{"ADDITIVE DECK"};
     k3_ui::GuardedButton initBtn_{"INIT PATCH"};
 
     k3_ui::K3HardwarePanel hardwarePanel_;

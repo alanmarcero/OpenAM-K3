@@ -99,17 +99,17 @@ inline const std::vector<Spec>& allSpecs() {
         {"lfo_to_vca",       "LFO to VCA",         "TREMOLO",  "LFO",
          "LFO Amplitude Tremolo Depth to BA6110 VCA (0..31)", 30, 0, 31, 0},
 
-        // TOUCH & KEY TRACKING
-        {"press_to_bal",     "Pressure to Balance","AT>BAL",   "TOUCH",
-         "Channel/Poly Aftertouch Pressure to OSC 1/2 Balance (0..15)", 31, 0, 15, 0},
-        {"press_to_vcf",     "Pressure to VCF",    "AT>VCF",   "TOUCH",
-         "Channel/Poly Aftertouch Pressure to SSM2044 VCF Cutoff (0..15)", 32, 0, 15, 4},
-        {"press_to_vca",     "Pressure to VCA",    "AT>VCA",   "TOUCH",
-         "Channel/Poly Aftertouch Pressure to VCA Level (0..15)", 33, 0, 15, 0},
+        // TOUCH & KEY TRACKING (6P-16 verified R7 = 31..38)
         {"key_to_vcf",       "Key Follow to VCF",  "KEY>VCF",  "TOUCH",
-         "Keyboard Pitch Tracking to SSM2044 VCF Cutoff (0..15)", 34, 0, 15, 8},
+         "Keyboard Pitch Tracking to SSM2044 VCF Cutoff (0..15)", 31, 0, 15, 8},
         {"key_to_vca",       "Key Scaling to VCA", "KEY>VCA",  "TOUCH",
-         "Keyboard Pitch Scaling to BA6110 VCA Level (0..15)", 35, 0, 15, 0},
+         "Keyboard Pitch Scaling to BA6110 VCA Level (0..15)", 32, 0, 15, 0},
+        {"press_to_bal",     "Pressure to Balance","AT>BAL",   "TOUCH",
+         "Channel/Poly Aftertouch Pressure to OSC 1/2 Balance (0..15)", 33, 0, 15, 0},
+        {"press_to_vcf",     "Pressure to VCF",    "AT>VCF",   "TOUCH",
+         "Channel/Poly Aftertouch Pressure to SSM2044 VCF Cutoff (0..15)", 34, 0, 15, 4},
+        {"press_to_vca",     "Pressure to VCA",    "AT>VCA",   "TOUCH",
+         "Channel/Poly Aftertouch Pressure to VCA Level (0..15)", 35, 0, 15, 0},
         {"press_to_lfo",     "Pressure to Vibrato","AT>VIB",   "TOUCH",
          "Aftertouch / Mod Wheel Depth to LFO Pitch Vibrato (0..15)", 36, 0, 15, 4},
         {"vel_to_vcf",       "Velocity to VCF",    "VEL>VCF",  "TOUCH",
@@ -137,6 +137,10 @@ inline juce::String formatSpecValue(const Spec& s, int v) {
             static constexpr const char* kRanges[3] = {"16'", "8'", "4'"};
             return kRanges[std::clamp(v, 0, 2)];
         }
+        case 5:
+            return juce::String(v) + " st";
+        case 8:
+            return ((v > 0) ? "+" : "") + juce::String(v) + " st";
         case 25:
             return k3::lfoShapeDisplayName(v);
         case 39:
@@ -151,13 +155,69 @@ inline juce::String formatSpecValue(const Spec& s, int v) {
     }
 }
 
+inline int parseSpecValue(const Spec& s, const juce::String& text) noexcept {
+    const auto t = text.trim();
+    if (t.isEmpty())
+        return s.defaultVal;
+    const auto lower = t.toLowerCase();
+
+    if (s.k3ParamNum == 1 || s.k3ParamNum == 7) {
+        if (lower == "off" || lower.startsWith("00"))
+            return 0;
+        for (int wi = 1; wi <= 33; ++wi) {
+            if (lower.contains(juce::String(k3::waveDisplayName(wi)).toLowerCase()))
+                return wi;
+        }
+        return std::clamp(t.getIntValue(), 0, 33);
+    }
+    if (s.k3ParamNum == 2) {
+        if (lower.startsWith("16")) return 0;
+        if (lower.startsWith("8"))  return 1;
+        if (lower.startsWith("4"))  return 2;
+        return std::clamp(t.getIntValue(), 0, 2);
+    }
+    if (s.k3ParamNum == 25) {
+        for (int i = 0; i <= 6; ++i) {
+            const auto disp = juce::String(k3::lfoShapeDisplayName(i)).toLowerCase();
+            if (lower == disp || lower.contains(disp.substring(2)))
+                return i;
+        }
+        const int n = t.getIntValue();
+        return std::clamp((n >= 1 && n <= 7 && lower.containsChar(' ')) ? (n - 1) : n, 0, 6);
+    }
+    if (s.k3ParamNum == 39) {
+        if (lower == "off")
+            return 0;
+        for (int i = 1; i <= 7; ++i) {
+            const auto disp = juce::String(k3::chorusDisplayName(i)).toLowerCase();
+            if (lower == disp || lower.contains(disp.substring(2)))
+                return i;
+        }
+        return std::clamp(t.getIntValue(), 0, 7);
+    }
+    if (s.k3ParamNum == 101 || s.k3ParamNum == 102)
+        return (lower == "on" || lower == "true" || lower == "yes" || t.getIntValue() != 0) ? 1 : 0;
+
+    return std::clamp(t.trimCharactersAtStart("+").getIntValue(), s.minVal, s.maxVal);
+}
+
+inline bool parseBoolText(const juce::String& text) noexcept {
+    const auto lower = text.trim().toLowerCase();
+    return lower == "on" || lower == "true" || lower == "yes" || lower == "1" || text.getFloatValue() >= 0.5f;
+}
+
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout() {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
     for (const auto& s : allSpecs()) {
         if (s.minVal == 0 && s.maxVal == 1) {
             layout.add(std::make_unique<juce::AudioParameterBool>(
-                juce::ParameterID{s.id, 1}, s.name, s.defaultVal != 0));
+                juce::ParameterID{s.id, 1},
+                s.name,
+                s.defaultVal != 0,
+                juce::AudioParameterBoolAttributes()
+                    .withStringFromValueFunction([](bool v, int) { return v ? juce::String("ON") : juce::String("OFF"); })
+                    .withValueFromStringFunction([](const juce::String& txt) { return parseBoolText(txt); })));
             continue;
         }
         const Spec specCopy = s;
@@ -167,8 +227,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
             s.minVal,
             s.maxVal,
             s.defaultVal,
-            juce::AudioParameterIntAttributes().withStringFromValueFunction(
-                [specCopy](int val, int) { return formatSpecValue(specCopy, val); })));
+            juce::AudioParameterIntAttributes()
+                .withStringFromValueFunction([specCopy](int val, int) { return formatSpecValue(specCopy, val); })
+                .withValueFromStringFunction([specCopy](const juce::String& txt) { return parseSpecValue(specCopy, txt); })));
     }
 
     layout.add(std::make_unique<juce::AudioParameterFloat>(
@@ -176,13 +237,23 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         "Panel Volume",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.005f),
         0.85f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
-            [](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; })));
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; })
+            .withValueFromStringFunction([](const juce::String& txt) {
+                const auto clean = txt.trim();
+                const float raw = clean.trimCharactersAtEnd("% ").getFloatValue();
+                if (clean.containsChar('%') || raw > 1.001f)
+                    return std::clamp(raw * 0.01f, 0.0f, 1.0f);
+                return std::clamp(raw, 0.0f, 1.0f);
+            })));
 
     layout.add(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID{kAuthenticDacId, 1},
         "Authentic 8-Bit Companded DAC",
-        true));
+        true,
+        juce::AudioParameterBoolAttributes()
+            .withStringFromValueFunction([](bool v, int) { return v ? juce::String("ON") : juce::String("OFF"); })
+            .withValueFromStringFunction([](const juce::String& txt) { return parseBoolText(txt); })));
 
     layout.add(suite::createAnalogUnisonParamGroup());
     return layout;

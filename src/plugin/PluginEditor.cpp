@@ -55,6 +55,43 @@ suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMK3Editor& ed, OpenAMK3
 } // namespace
 
 // ============================================================================
+// OpenAMK3Editor::UtilityLaf
+// ============================================================================
+void OpenAMK3Editor::UtilityLaf::drawButtonText(juce::Graphics& g,
+                                                juce::TextButton& b,
+                                                bool /*hover*/,
+                                                bool /*down*/)
+{
+    const auto& fonts = k3_ui::K3Fonts::instance();
+    g.setFont(fonts.condensedBold(10.5f));
+    const auto col = b.findColour(b.getToggleState() ? juce::TextButton::textColourOnId
+                                                     : juce::TextButton::textColourOffId);
+    g.setColour(col);
+
+    if (b.getTitle() == "Toggle Additive Drawbar Deck") {
+        const auto r = b.getLocalBounds().toFloat();
+        g.drawText(b.getButtonText(), r.withTrimmedRight(18.0f).withTrimmedLeft(6.0f),
+                   juce::Justification::centred, true);
+        const float cx = r.getRight() - 11.5f;
+        const float cy = r.getCentreY();
+        juce::Path chev;
+        if (b.getToggleState()) {
+            chev.startNewSubPath(cx - 3.6f, cy + 1.8f);
+            chev.lineTo(cx, cy - 2.0f);
+            chev.lineTo(cx + 3.6f, cy + 1.8f);
+        } else {
+            chev.startNewSubPath(cx - 3.6f, cy - 1.8f);
+            chev.lineTo(cx, cy + 2.0f);
+            chev.lineTo(cx + 3.6f, cy - 1.8f);
+        }
+        g.strokePath(chev, juce::PathStrokeType(1.45f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        return;
+    }
+
+    g.drawText(b.getButtonText(), b.getLocalBounds().reduced(4, 0), juce::Justification::centred, true);
+}
+
+// ============================================================================
 // OpenAMK3Editor::StatusBadge
 // ============================================================================
 OpenAMK3Editor::StatusBadge::StatusBadge() {
@@ -378,6 +415,58 @@ void OpenAMK3Editor::paintOverChildren(juce::Graphics& g) {
     }
 }
 
+juce::String OpenAMK3Editor::buildHoveredParamSummary() const {
+    if (!proc_.extendedSettings().hoverBarEnabled)
+        return {};
+    const auto* c = juce::Desktop::getInstance().getMainMouseSource().getComponentUnderMouse();
+    while (c != nullptr && c != this) {
+        juce::String pid;
+        juce::String label;
+        if (const auto* knob = dynamic_cast<const k3_ui::K3StudioKnob*>(c)) {
+            pid = knob->spec().id;
+            const int pNum = knob->spec().k3ParamNum;
+            label = ((pNum <= 39) ? (juce::String(pNum).paddedLeft('0', 2) + " ") : juce::String())
+                  + knob->spec().name;
+        } else if (c == &dacBtn_) {
+            pid = k3_params::kAuthenticDacId;
+            label = "Authentic 8-Bit DAC";
+        } else if (dynamic_cast<const suite::AnalogUnisonStrip*>(c) != nullptr) {
+            return {};
+        } else if (c->getTitle() == "Panel Volume") {
+            pid = k3_params::kMasterVolId;
+            label = "Panel Volume";
+        } else if (c->getTitle() == "Stereo BBD Chorus") {
+            pid = "chorus";
+            label = "39 Stereo BBD Chorus";
+        } else if (c->getTitle() == "Portamento On") {
+            pid = "porta_on";
+            label = "Portamento On";
+        } else if (c->getTitle() == "Solo Mono Mode") {
+            pid = "mono_mode";
+            label = "Solo Mono Mode";
+        } else if (c->getTitle() == "K3 Alpha Dial") {
+            if (const auto* spec = k3_params::findSpecByK3Num(proc_.activeParamCursor())) {
+                pid = spec->id;
+                label = ((spec->k3ParamNum <= 39) ? (juce::String(spec->k3ParamNum).paddedLeft('0', 2) + " ") : juce::String())
+                      + spec->name;
+            }
+        }
+        if (pid.isNotEmpty()) {
+            if (const auto* p = proc_.apvts().getParameter(pid)) {
+                juce::String out = label.toUpperCase() + " : " + p->getCurrentValueAsText();
+                const int cc = proc_.midiCc().assignment(pid);
+                if (cc >= 0)
+                    out += "   [CC " + juce::String(cc) + "]";
+                if (proc_.midiCc().isLocked(pid))
+                    out += "   [LOCKED]";
+                return out;
+            }
+        }
+        c = c->getParentComponent();
+    }
+    return {};
+}
+
 void OpenAMK3Editor::refreshFromProcessorNow() {
     proc_.syncMessageThreadState();
     const auto snap = proc_.readUiSnapshot();
@@ -399,17 +488,19 @@ void OpenAMK3Editor::refreshFromProcessorNow() {
     dacBtn_.setButtonText(snap.authenticDac ? "8-BIT DAC: ON" : "8-BIT DAC: OFF");
 
     additiveToggleBtn_.setToggleState(additiveExpanded_, juce::dontSendNotification);
-    additiveToggleBtn_.setButtonText(additiveExpanded_ ? "ADDITIVE DECK ^" : "ADDITIVE DECK v");
+    additiveToggleBtn_.setButtonText("ADDITIVE DECK");
 
     static constexpr const char* kFoot[3] = {"16'", "8'", "4'"};
-    const juce::String nextSummary =
-        "DWM1:" + juce::String(snap.patch.osc1Wave).paddedLeft('0', 2) + " "
-        + k3::waveDisplayName(snap.patch.osc1Wave)
-        + "[" + kFoot[std::clamp<int>(snap.patch.osc1Range, 0, 2)] + "]  |  "
-        + "DWM2:" + juce::String(snap.patch.osc2Wave).paddedLeft('0', 2) + " "
-        + k3::waveDisplayName(snap.patch.osc2Wave)
-        + "  |  SSM2044:" + juce::String(snap.patch.vcfCutoff)
-        + "  " + k3::chorusDisplayName(snap.patch.chorus);
+    const juce::String hovered = buildHoveredParamSummary();
+    const juce::String nextSummary = hovered.isNotEmpty()
+        ? hovered
+        : ("DWM1:" + juce::String(snap.patch.osc1Wave).paddedLeft('0', 2) + " "
+           + k3::waveDisplayName(snap.patch.osc1Wave)
+           + "[" + kFoot[std::clamp<int>(snap.patch.osc1Range, 0, 2)] + "]  |  "
+           + "DWM2:" + juce::String(snap.patch.osc2Wave).paddedLeft('0', 2) + " "
+           + k3::waveDisplayName(snap.patch.osc2Wave)
+           + "  |  SSM2044:" + juce::String(snap.patch.vcfCutoff)
+           + "  " + k3::chorusDisplayName(snap.patch.chorus));
     if (waveSummaryText_ != nextSummary) {
         waveSummaryText_ = nextSummary;
         stage_.repaint(464, kToolbarH, 362, kUtilityBarH);
@@ -421,6 +512,11 @@ void OpenAMK3Editor::refreshFromProcessorNow() {
         additiveDeck_.updateFromSnapshot(snap);
     if (keybedVisible_)
         keybed_.updateFromSnapshot(snap);
+
+    if (patchBrowser_ && patchBrowser_->isVisible()) {
+        patchBrowser_->setCurrentPatchUri(proc_.currentBankId() + "::" + juce::String(proc_.currentPatchIndex()),
+                                          proc_.isPatchDirty());
+    }
 }
 
 void OpenAMK3Editor::timerCallback() {
@@ -456,19 +552,62 @@ void OpenAMK3Editor::openPatchBrowser() {
             proc_.pushUndoSnapshot("browser_load");
             refreshFromProcessorNow();
         };
+        cb.onAutoAudition = [this]() { proc_.sendUiNoteOn(60, 102); };
+        cb.onStopAudition = [this]() { proc_.sendUiNoteOff(60); };
         cb.onSavePatch = [this](const juce::String& name, const juce::String& cat) {
-            proc_.saveCurrentPatchToUserBank(name, cat, false);
-            showStatusToast("Saved Tone: " + name);
+            const auto prefBank = patchBrowser_ ? patchBrowser_->selectedUserBankId() : juce::String{};
+            proc_.saveCurrentPatchToUserBank(name, cat, false, prefBank);
+            if (patchBrowser_) patchBrowser_->reload();
+            refreshFromProcessorNow();
+            showStatusToast("Saved Tone: " + proc_.currentDisplayPatchName());
         };
         cb.onSavePatchAs = [this](const juce::String& name, const juce::String& cat) {
-            proc_.saveCurrentPatchToUserBank(name, cat, true);
-            showStatusToast("Saved Tone As: " + name);
+            const auto prefBank = patchBrowser_ ? patchBrowser_->selectedUserBankId() : juce::String{};
+            proc_.saveCurrentPatchToUserBank(name, cat, true, prefBank);
+            if (patchBrowser_) patchBrowser_->reload();
+            refreshFromProcessorNow();
+            showStatusToast("Saved Tone As: " + proc_.currentDisplayPatchName());
         };
-        cb.onRevertPatch = [this]() { proc_.revertCurrentPatch(); };
-        cb.onInitPatch = [this]() { proc_.loadInitPatch(); };
-        cb.onMutatePatch = [this](float amt) { proc_.loadMutatedPatch(amt); };
+        cb.onRevertPatch = [this]() { proc_.revertCurrentPatch(); refreshFromProcessorNow(); };
+        cb.onInitPatch = [this]() { proc_.loadInitPatch(); refreshFromProcessorNow(); };
+        cb.onMutatePatch = [this](float amt) { proc_.loadMutatedPatch(amt); refreshFromProcessorNow(); };
+        cb.onCopyPatch = [this]() {
+            proc_.copyPatchToClipboard();
+            showStatusToast("Copied Tone to Clipboard");
+        };
+        cb.onPastePatch = [this]() {
+            proc_.pastePatchFromClipboard();
+            refreshFromProcessorNow();
+            showStatusToast("Pasted Tone from Clipboard");
+        };
         cb.onImportFiles = [this]() { browseImportSysex(false); };
         cb.onExportSyx = [this]() { browseSaveSysex(); };
+        cb.onExportZip = [this]() { browseExportZipPack(); };
+        cb.onExportBank = [this](const juce::String& bankId) { browseExportBankById(bankId); };
+        cb.onCreateUserBank = [this](const juce::String& bankName) {
+            proc_.createUserBank(bankName);
+            refreshFromProcessorNow();
+        };
+        cb.onRenameUserBank = [this](const juce::String& bankId, const juce::String& newName) {
+            proc_.renameUserBank(bankId, newName);
+            refreshFromProcessorNow();
+        };
+        cb.onDuplicateUserBank = [this](const juce::String& bankId) { proc_.duplicateUserBank(bankId); };
+        cb.onDeleteUserBank = [this](const juce::String& bankId) {
+            proc_.deleteUserBank(bankId);
+            refreshFromProcessorNow();
+        };
+        cb.onRenameUserPatch = [this](const suite::PatchRecord& rec, const juce::String& newName) {
+            proc_.renameUserPatch(rec.bankId, rec.slotIndex, newName);
+            refreshFromProcessorNow();
+        };
+        cb.onDuplicateUserPatch = [this](const suite::PatchRecord& rec) {
+            proc_.duplicateUserPatch(rec.bankId, rec.slotIndex);
+        };
+        cb.onDeleteUserPatch = [this](const suite::PatchRecord& rec) {
+            proc_.deleteUserPatch(rec.bankId, rec.slotIndex);
+            refreshFromProcessorNow();
+        };
         cb.onLoadCartridge = [this](const juce::String&) { browseImportSysex(true); };
         cb.onRescan = [this]() { proc_.rescanUserBanks(); };
         cb.onAddExternalFolder = [this](const juce::File& dir) {
@@ -487,9 +626,20 @@ void OpenAMK3Editor::openPatchBrowser() {
 
         patchBrowser_ = std::make_unique<suite::PatchBrowserComponent>(proc_.patchManager(), std::move(cb));
         patchBrowser_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, juce::Colour(0xff24c6c9)));
+        patchBrowser_->setExportButtonLabels("Exp .syx",
+                                             "Export K3 Single Tone, 50-Tone Bank, or 128-Harmonic Additive Wave (.syx)",
+                                             "Exp .zip",
+                                             "Export portable .zip soundbank pack of User Banks & metadata");
+        patchBrowser_->setImportBankCtaText("Import K3 .SYX / .ZIP...",
+                                            "Import one or more K3 / K3m .syx files or .zip soundbank archives");
         stage_.addAndMakeVisible(*patchBrowser_);
         layoutStage();
+    } else {
+        proc_.rescanUserBanks();
     }
+    patchBrowser_->setCurrentPatchUri(proc_.currentBankId() + "::" + juce::String(proc_.currentPatchIndex()),
+                                      proc_.isPatchDirty());
+    patchBrowser_->reload();
     patchBrowser_->setVisible(true);
     patchBrowser_->toFront(true);
 }
@@ -508,6 +658,10 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
         proc_.applyExtendedSettings(s);
         const auto tbTheme = suite::ToolbarTheme::forTheme(s.theme, juce::Colour(0xff24c6c9));
         toolbar_.setTheme(tbTheme);
+        if (patchBrowser_)
+            patchBrowser_->setTheme(tbTheme);
+        if (settingsDialog_)
+            settingsDialog_->setTheme(tbTheme);
         if (s.tooltipsEnabled && !tooltipWindow_)
             tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, 550);
         else if (!s.tooltipsEnabled && tooltipWindow_)
@@ -521,6 +675,22 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
     };
     cb.onSaveCcProfile = [this](const juce::File& f) { proc_.midiCc().saveProfile(f); };
     cb.onLoadCcProfile = [this](const juce::File& f) { proc_.midiCc().loadProfile(f); };
+    cb.onLoadScala = [this](const juce::File& f) {
+        juce::String err;
+        showStatusToast(proc_.loadScalaFile(f, err) ? ("Loaded Scala: " + f.getFileName()) : err);
+    };
+    cb.onLoadKbm = [this](const juce::File& f) {
+        juce::String err;
+        showStatusToast(proc_.loadKbmFile(f, err) ? ("Loaded KBM: " + f.getFileName()) : err);
+    };
+    cb.onLoadTun = [this](const juce::File& f) {
+        juce::String err;
+        showStatusToast(proc_.loadTunFile(f, err) ? ("Loaded TUN: " + f.getFileName()) : err);
+    };
+    cb.onResetTuning = [this]() {
+        proc_.resetTuningTo12Tet();
+        showStatusToast("Reset Tuning to 12-TET");
+    };
     cb.onClose = [this]() { closeSettingsDialog(); };
 
     const auto hwInfo = proc_.buildHardwareRomInfo(
@@ -528,13 +698,26 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
         [this]() { browseBackupSram(); },
         [this]() { browseRestoreSram(); });
 
+    suite::ExtendedSettingsCapabilities caps;
+    caps.showQuality = false;
+    caps.showSafetyBuffer = false;
+    caps.showTurboMidi = false;
+    caps.showMulticore = false;
+    caps.showOpenGl = false;
+    caps.showMpe = false;
+    caps.showMacros = false;
+    caps.showVoicePriority = false;
+    caps.showAuthenticDac = true;
+    caps.showLimiterCeiling = true;
+
     settingsDialog_ = std::make_unique<suite::ExtendedSettingsDialog>(
         proc_.extendedSettings(),
         &proc_.midiCc(),
         &proc_.mtsClient(),
         hwInfo,
         std::move(cb),
-        "OpenAM-K3");
+        "OpenAM-K3",
+        caps);
     settingsDialog_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, juce::Colour(0xff24c6c9)));
     stage_.addAndMakeVisible(*settingsDialog_);
     layoutStage();
@@ -571,18 +754,61 @@ void OpenAMK3Editor::browseLoadRom() {
 
 void OpenAMK3Editor::browseImportSysex(bool toCartridge) {
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        toCartridge ? "Load K3 50-Tone Cartridge SysEx (.syx)" : "Import K3 / K3m SysEx (.syx)",
+        toCartridge ? "Load K3 50-Tone Cartridge SysEx (.syx)" : "Import K3 / K3m SysEx (.syx, .zip)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
-        "*.syx;*.SYX");
-    fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        toCartridge ? "*.syx;*.SYX" : "*.syx;*.SYX;*.zip;*.ZIP");
+    const int flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
+                    | (toCartridge ? 0 : juce::FileBrowserComponent::canSelectMultipleItems);
+    fileChooser_->launchAsync(flags,
         [this, toCartridge](const juce::FileChooser& fc) {
-            const auto f = fc.getResult();
+            const auto results = fc.getResults();
+            if (results.isEmpty())
+                return;
+            juce::String lastMsg;
+            for (const auto& f : results) {
+                if (f.existsAsFile())
+                    proc_.importSysexFile(f, lastMsg, toCartridge);
+            }
+            if (patchBrowser_ && patchBrowser_->isVisible())
+                patchBrowser_->reload();
+            showStatusToast(lastMsg);
+            refreshFromProcessorNow();
+        });
+}
+
+void OpenAMK3Editor::browseExportBankById(const juce::String& bankId) {
+    const auto baseTitle = bankId.isNotEmpty()
+        ? proc_.patchManager().bankNameForId(bankId)
+        : proc_.patchManager().bankNameForId(proc_.currentBankId());
+    const auto defName = juce::File::createLegalFileName(baseTitle.isEmpty() ? "OpenAM_K3_Bank" : baseTitle) + ".syx";
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Export K3 50-Tone Bank SysEx (.syx)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defName),
+        "*.syx");
+    fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [this, bankId](const juce::FileChooser& fc) {
+            auto f = fc.getResult();
             if (f == juce::File())
                 return;
-            juce::String msg;
-            proc_.importSysexFile(f, msg, toCartridge);
-            showStatusToast(msg);
-            refreshFromProcessorNow();
+            f = f.withFileExtension(".syx");
+            const bool ok = proc_.exportBankByIdSysex(bankId, f);
+            showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export SysEx");
+        });
+}
+
+void OpenAMK3Editor::browseExportZipPack() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Export OpenAM-K3 Soundbank Pack (.zip)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenAM-K3_UserBanks.zip"),
+        "*.zip");
+    fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [this](const juce::FileChooser& fc) {
+            auto f = fc.getResult();
+            if (f == juce::File())
+                return;
+            f = f.withFileExtension(".zip");
+            const bool ok = proc_.exportUserBanksZip(f);
+            showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export .zip pack");
         });
 }
 
@@ -675,13 +901,16 @@ void OpenAMK3Editor::filesDropped(const juce::StringArray& files, int, int) {
         if (f.hasFileExtension(".syx")) {
             if (proc_.importSysexFile(f, msg, false)) {
                 showStatusToast(msg);
-                break;
             }
         } else if (proc_.loadRomFileOrDir(f, msg)) {
             showStatusToast(msg);
             break;
+        } else if (f.hasFileExtension(".zip") && proc_.importSysexFile(f, msg, false)) {
+            showStatusToast(msg);
         }
     }
+    if (patchBrowser_ && patchBrowser_->isVisible())
+        patchBrowser_->reload();
     refreshFromProcessorNow();
     repaint();
 }

@@ -438,13 +438,13 @@ K3HardwarePanel::~K3HardwarePanel() {
 }
 
 void K3HardwarePanel::selectParamGroup(int groupIdx) {
-    static constexpr int kGroupLists[7][14] = {
+    static constexpr int kGroupLists[7][16] = {
         {1, 2, 3, 101, 0},
         {7, 8, 9, 0},
         {4, 6, 5, 102, 0},
         {10, 11, 12, 13, 14, 15, 17, 18, 0},
         {19, 20, 21, 23, 24, 0},
-        {25, 26, 27, 28, 29, 30, 31, 32, 34, 36, 37, 38, 0},
+        {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 0},
         {39, 0}
     };
     const int g = std::clamp(groupIdx, 0, 6);
@@ -515,6 +515,12 @@ void K3HardwarePanel::updateFromSnapshot(const k3_plugin::UiSnapshot& snap) {
         }
     }
 
+    const int nextVolPct = juce::roundToInt(std::clamp(snap.panelVolume01, 0.0f, 1.0f) * 100.0f);
+    const int nextChorus = std::clamp<int>(snap.patch.chorus, 0, 7);
+    const bool faderReadoutChanged = (panelVolPct_ != nextVolPct) || (chorusMode_ != nextChorus);
+    panelVolPct_ = nextVolPct;
+    chorusMode_ = nextChorus;
+
     activeBank0to4_ = nextBank;
     activeTone0to9_ = nextTone;
     activeParamNum_ = snap.activeParamNum;
@@ -523,6 +529,8 @@ void K3HardwarePanel::updateFromSnapshot(const k3_plugin::UiSnapshot& snap) {
 
     if (voicesChanged)
         repaint(270, 8, 120, 42);
+    if (faderReadoutChanged)
+        repaint(18, 50, 372, 18);
 }
 
 void K3HardwarePanel::resized() {
@@ -647,13 +655,22 @@ void K3HardwarePanel::paint(juce::Graphics& g) {
                    juce::Justification::centred, false);
     }
 
-    // Fader silkscreen captions
+    // Fader silkscreen captions + live right-aligned cyan value readouts
     g.setFont(fonts.condensedBold(9.2f));
     g.setColour(juce::Colour(0xffc3ccd6));
-    g.drawText("MASTER VOLUME", juce::Rectangle<float>(22.0f, 54.0f, 168.0f, 12.0f),
+    g.drawText("PANEL VOLUME", juce::Rectangle<float>(22.0f, 54.0f, 110.0f, 12.0f),
                juce::Justification::centredLeft, false);
-    g.drawText("STEREO BBD CHORUS (OFF / 1..7)", juce::Rectangle<float>(206.0f, 54.0f, 178.0f, 12.0f),
+    g.drawText("STEREO CHORUS", juce::Rectangle<float>(206.0f, 54.0f, 96.0f, 12.0f),
                juce::Justification::centredLeft, false);
+
+    g.setFont(fonts.mono(8.8f));
+    g.setColour(juce::Colour(0xff7ef4ea));
+    g.drawText(juce::String(panelVolPct_) + "%",
+               juce::Rectangle<float>(132.0f, 54.0f, 56.0f, 12.0f),
+               juce::Justification::centredRight, false);
+    g.drawText(juce::String(k3::chorusDisplayName(chorusMode_)).toUpperCase(),
+               juce::Rectangle<float>(298.0f, 54.0f, 84.0f, 12.0f),
+               juce::Justification::centredRight, true);
 
     // Right section headers
     g.setColour(juce::Colour(0xff24c6c9));

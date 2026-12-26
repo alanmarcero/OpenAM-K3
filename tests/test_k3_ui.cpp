@@ -227,6 +227,84 @@ int main() {
         proc.setStateInformation(stateBlob.getData(), static_cast<int>(stateBlob.getSize()));
         K3_CHECK(proc.buildPatchFromApvts().vcfCutoff == 25);
 
+        // 7. Parameter StringFromValue/ValueFromString round-trip, Cartridge Bank switching, Scale Lock & Bypass
+        for (auto* rawP : proc.getParameters()) {
+            auto* rp = dynamic_cast<juce::RangedAudioParameter*>(rawP);
+            if (rp == nullptr)
+                continue;
+            for (float n : {0.0f, 0.5f, 1.0f}) {
+                const juce::String txt = rp->getText(n, 64);
+                K3_CHECK(txt.isNotEmpty() && !txt.contains("-0.0"));
+                const float parsed = rp->getValueForText(txt);
+                K3_CHECK(std::isfinite(parsed) && parsed >= -0.001f && parsed <= 1.001f);
+            }
+        }
+
+        proc.setCartridgeSelected(true);
+        K3_CHECK(proc.isCartridgeSelected() && proc.currentBankId() == "k3_alan_m_b");
+        K3_CHECK(proc.readUiSnapshot().leftLedChars[0] == 'C');
+        proc.setCartridgeSelected(false);
+        K3_CHECK(!proc.isCartridgeSelected() && proc.currentBankId() == "k3_alan_m_a");
+        K3_CHECK(proc.readUiSnapshot().leftLedChars[0] == 'I');
+
+        {
+            auto s = proc.extendedSettings();
+            s.rt.scaleLockRoot = 0;
+            s.rt.scaleLockType = static_cast<int>(suite::ScaleLockType::Major);
+            proc.applyExtendedSettings(s);
+
+            juce::AudioBuffer<float> sb(2, 256);
+            juce::MidiBuffer mOn;
+            mOn.addEvent(juce::MidiMessage::noteOn(1, 61, uint8_t(110)), 0);
+            proc.processBlock(sb, mOn);
+
+            s.rt.scaleLockRoot = 5;
+            s.rt.scaleLockType = static_cast<int>(suite::ScaleLockType::MinorPentatonic);
+            proc.applyExtendedSettings(s);
+
+            juce::MidiBuffer mOff;
+            mOff.addEvent(juce::MidiMessage::noteOff(1, 61), 0);
+            proc.processBlock(sb, mOff);
+            K3_CHECK(proc.readUiSnapshot().heldNotesLo == 0u && proc.readUiSnapshot().heldNotesHi == 0u);
+
+            mOn.clear();
+            mOn.addEvent(juce::MidiMessage::noteOn(1, 60, uint8_t(110)), 0);
+            proc.processBlock(sb, mOn);
+            sb.clear();
+            juce::MidiBuffer emptyM;
+            proc.processBlockBypassed(sb, emptyM);
+            K3_CHECK(sb.getMagnitude(0, 256) == 0.0f && proc.readUiSnapshot().heldNotesLo == 0u);
+        }
+
+        // 8. Patch & Bank Management CRUD (+ sidecar .names persistence, Copy/Paste, Zip Pack Export)
+        {
+            proc.createUserBank("K3 Hybrid Vault");
+            const auto createdBankId = proc.currentBankId();
+            K3_CHECK(createdBankId != "k3_alan_m_a" && createdBankId != "k3_alan_m_b");
+            K3_CHECK(proc.saveCurrentPatchToUserBank("SSM Brass Stack", "Brass", true, createdBankId));
+            K3_CHECK(proc.currentDisplayPatchName().contains("SSM Brass Stack"));
+            const int savedSlot = proc.currentPatchIndex();
+            proc.renameUserPatch(createdBankId, savedSlot, "SSM Brass V2");
+            K3_CHECK(proc.currentDisplayPatchName().contains("SSM Brass V2"));
+
+            // Verify sidecar .names survives a full disk rescan while keeping .syx 3,646-byte pure hardware SysEx
+            proc.rescanUserBanks();
+            proc.selectBankPatch(createdBankId, savedSlot);
+            K3_CHECK(proc.currentDisplayPatchName().contains("SSM Brass V2"));
+
+            proc.copyPatchToClipboard();
+            proc.loadInitPatch();
+            proc.pastePatchFromClipboard();
+            K3_CHECK(proc.currentDisplayPatchName().contains("SSM Brass V2"));
+
+            proc.duplicateUserPatch(createdBankId, savedSlot);
+            proc.duplicateUserBank(createdBankId);
+            const auto zipOut = tempDir.getFile().getChildFile("k3_pack.zip");
+            K3_CHECK(proc.exportUserBanksZip(zipOut) && zipOut.existsAsFile() && zipOut.getSize() > 256);
+            proc.renameUserBank(createdBankId, "K3 Vault Renamed");
+            proc.deleteUserBank(proc.currentBankId());
+        }
+
         const auto romZip = k3_test::findK3RomZipPath();
         if (!romZip.empty()) {
             juce::String msg;

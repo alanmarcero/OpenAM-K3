@@ -47,6 +47,43 @@ juce::String formatNumberedPatchName(int slot0to49, const juce::String& baseName
     return clean.isEmpty() ? (num + " Hybrid Tone") : (num + " " + clean);
 }
 
+juce::File sidecarNamesFileFor(const juce::File& syxFile) {
+    return syxFile.withFileExtension(".names");
+}
+
+void writeSidecarNamesFile(const juce::File& syxFile,
+                           const std::array<juce::String, k3::kTonesPerBank>& names) {
+    if (syxFile == juce::File())
+        return;
+    juce::StringArray lines;
+    for (int i = 0; i < k3::kTonesPerBank; ++i)
+        lines.add(stripLeadingSlotNumber(names[static_cast<size_t>(i)]));
+    sidecarNamesFileFor(syxFile).replaceWithText(lines.joinIntoString("\n") + "\n");
+}
+
+void readSidecarNamesIfPresent(const juce::File& syxFile,
+                               std::array<juce::String, k3::kTonesPerBank>& ioNames) {
+    const auto nf = sidecarNamesFileFor(syxFile);
+    if (!nf.existsAsFile())
+        return;
+    juce::StringArray lines;
+    nf.readLines(lines);
+    for (int i = 0; i < k3::kTonesPerBank && i < lines.size(); ++i) {
+        const auto clean = lines[i].trim();
+        if (clean.isNotEmpty())
+            ioNames[static_cast<size_t>(i)] = formatNumberedPatchName(i, clean);
+    }
+}
+
+bool isDefaultUserSlotName(const juce::String& name) {
+    const auto stripped = stripLeadingSlotNumber(name).trim().toLowerCase();
+    return stripped.isEmpty()
+        || stripped == "user hybrid"
+        || stripped == "user tone"
+        || stripped == "hybrid tone"
+        || suite::isInitPatchName(stripped);
+}
+
 } // namespace
 
 ProcessorOptions& OpenAMK3Processor::globalDefaultOptions() noexcept {
@@ -92,7 +129,8 @@ void OpenAMK3Processor::initAfterConstruction() {
     patchManager_.setCartridgeSlots({{"cart_a", "K3 Memory Cartridge (50 Tones)", {}}});
 
     settings_.loadDefaults(kPluginFolderName, settingsFile());
-    tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
+    clearActiveNoteMapRt();
+    rebuildCustomTuningTable();
 
     standalone_.prepare(sampleRate_);
     analogUnison_.prepare(sampleRate_);
@@ -104,11 +142,17 @@ void OpenAMK3Processor::initAfterConstruction() {
     scanDiskUserBanks();
     rebuildPatchManager();
 
-    // Cold-boot into Alan M Bank A slot 01 ("01 Prism Brass")
+    // Cold-boot into Alan M Bank A slot 01 (or user-configured startup default patch)
     selectBankPatch(kBankAlanMA, 0);
 
     if (!opts_.disableRomAutoDiscovery)
         runRomAutoDiscovery();
+
+    const auto defUri = patchManager_.defaultPatchUri();
+    if (defUri.isNotEmpty()) {
+        if (const auto* defRec = patchManager_.findByUri(defUri))
+            selectBankPatch(defRec->bankId, defRec->slotIndex);
+    }
 
     pushRtSettings();
     updateReportedLatency();
@@ -191,28 +235,34 @@ void OpenAMK3Processor::loadBundledBanks() {
 }
 
 void OpenAMK3Processor::scanDiskUserBanks() {
-    std::vector<juce::File> syxFiles;
+    struct CandidateFile {
+        juce::File file;
+        bool readOnly = false;
+    };
+    std::vector<CandidateFile> syxFiles;
     const auto userDir = userBanksRoot();
     if (userDir.isDirectory()) {
         auto found = suite::PatchBankManager::collectPatchFiles(userDir, "syx", patchManager_.zipCacheDirectory(), true);
-        syxFiles.insert(syxFiles.end(), found.begin(), found.end());
+        for (const auto& f : found)
+            syxFiles.push_back({f, false});
     }
     for (const auto& ext : patchManager_.externalSources()) {
         if (!ext.enabled)
             continue;
         const juce::File target(ext.path);
         auto found = suite::PatchBankManager::collectPatchFiles(target, "syx", patchManager_.zipCacheDirectory(), true);
-        syxFiles.insert(syxFiles.end(), found.begin(), found.end());
+        for (const auto& f : found)
+            syxFiles.push_back({f, true});
     }
 
     std::lock_guard<std::mutex> lock(bankMutex_);
-    // Retain factory & hardware banks; replace scanned disk user banks
+    // Retain factory, cartridge, and non-disk-scanned banks; replace scanned disk user banks
     banks_.erase(std::remove_if(banks_.begin(), banks_.end(), [](const StoredBank& b) {
-        return b.kind == suite::BankKind::User;
+        return b.fromDiskScan;
     }), banks_.end());
 
-    int idx = 1;
-    for (const auto& f : syxFiles) {
+    for (const auto& cand : syxFiles) {
+        const auto& f = cand.file;
         juce::MemoryBlock mb;
         if (!f.loadFileAsData(mb) || mb.getSize() == 0u)
             continue;
@@ -222,11 +272,19 @@ void OpenAMK3Processor::scanDiskUserBanks() {
         if (!parsed.hasBank && !parsed.hasSingleTone)
             continue;
 
+        const juce::String bid = (cand.readOnly ? "k3_ext_" : "k3_user_")
+            + juce::String::toHexString(static_cast<juce::int64>(
+                suite::fnv1a64(f.getFullPathName().toRawUTF8(),
+                               static_cast<size_t>(f.getFullPathName().getNumBytesAsUTF8()))));
+        if (findBank(bid) != nullptr)
+            continue;
+
         StoredBank sb;
-        sb.id = "k3_user_" + juce::String(idx++);
+        sb.id = bid;
         sb.name = f.getFileNameWithoutExtension();
         sb.kind = suite::BankKind::User;
-        sb.readOnly = false;
+        sb.readOnly = cand.readOnly;
+        sb.fromDiskScan = true;
         sb.sourceFile = f;
 
         if (parsed.hasBank) {
@@ -235,6 +293,7 @@ void OpenAMK3Processor::scanDiskUserBanks() {
                 const auto p = k3::unpackTone(sb.tones[static_cast<size_t>(i)]);
                 sb.names[static_cast<size_t>(i)] = k3::inferDescriptivePatchName(p, i);
             }
+            readSidecarNamesIfPresent(f, sb.names);
         } else {
             const auto initRaw = k3::packTone(k3::makeInitPatch());
             sb.tones.fill(initRaw);
@@ -245,6 +304,7 @@ void OpenAMK3Processor::scanDiskUserBanks() {
                     ? formatNumberedPatchName(0, f.getFileNameWithoutExtension())
                     : juce::String(k3::inferDescriptivePatchName(p, i));
             }
+            readSidecarNamesIfPresent(f, sb.names);
         }
         if (parsed.hasAdditiveWave) {
             sb.harmonics = parsed.additiveHarmonics;
@@ -378,7 +438,10 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
     }
 
     std::array<k3::RawTone, k3::kTonesPerBank> activeBankTones{};
+    std::array<k3::RawTone, k3::kTonesPerBank> cartBankTones{};
     k3::AdditiveHarmonics activeHarmonics{};
+    k3::AdditiveHarmonics cartHarmonics{};
+    bool hasCartHarmonics = false;
     {
         std::lock_guard<std::mutex> bLock(bankMutex_);
         auto* existing = findBankMut(kBankHwFactory);
@@ -392,6 +455,13 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
             curBank = &banks_.front();
         if (curBank != nullptr)
             activeBankTones = curBank->tones;
+        if (const auto* cBank = findBank(lastCartridgeBankId_)) {
+            cartBankTones = cBank->tones;
+            cartHarmonics = cBank->harmonics;
+            hasCartHarmonics = cBank->hasHarmonics;
+        } else {
+            cartBankTones = activeBankTones;
+        }
         activeHarmonics = currentHarmonics_;
     }
     rebuildPatchManager();
@@ -408,6 +478,7 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
         }
         board_->setAuthenticDac(authenticDacRaw_ == nullptr || authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
         board_->setVintageDrift(settings_.rt.vintageDrift);
+        board_->loadCartridgeBank(cartBankTones, hasCartHarmonics ? &cartHarmonics : nullptr);
         board_->seedInternalBank(activeBankTones, &activeHarmonics, curSlot);
         board_->applyPatchImmediate(curPatch, curSlot);
         rtLastFwTone_ = board_->currentFirmwareToneNumber();
@@ -434,6 +505,10 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
 
 void OpenAMK3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     sampleRate_ = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
+    clearActiveNoteMapRt();
+    rtHeldLo_ = 0u;
+    rtHeldHi_ = 0u;
+    rtScopeDecim_ = 0;
     standalone_.prepare(sampleRate_);
     standalone_.setPatch(buildPatchFromApvts());
     standalone_.setAdditiveHarmonics(currentAdditiveHarmonics());
@@ -465,11 +540,18 @@ void OpenAMK3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, j
     if (!bypassReleased_) {
         bypassReleased_ = true;
         standalone_.allSoundOff();
-        std::unique_lock<std::mutex> lock(boardMutex_, std::try_to_lock);
-        if (lock.owns_lock() && board_ && board_->hasRom())
-            board_->panic();
+        analogUnison_.reset();
+        postFx_.reset();
+        limiter_.reset();
+        {
+            std::unique_lock<std::mutex> lock(boardMutex_, std::try_to_lock);
+            if (lock.owns_lock() && board_ && board_->hasRom())
+                board_->panic();
+        }
         rtHeldLo_ = 0u;
         rtHeldHi_ = 0u;
+        clearActiveNoteMapRt();
+        publishSnapshotRt(false);
     }
     midiMessages.clear();
 }
@@ -488,7 +570,22 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         ? rts.authenticDac
         : (authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
 
+    if (mtsClient_.hasMaster()) {
+        for (int n = 0; n < 128; ++n) {
+            const double h = mtsClient_.noteToHz(n);
+            rtMtsHz_[static_cast<size_t>(n)] = (h > 1.0 && std::isfinite(h))
+                ? h
+                : (440.0 * std::exp2((double(n) - 69.0) / 12.0));
+        }
+        standalone_.setNoteFrequencyTable(&rtMtsHz_);
+    } else if (hasCustomTuning_.load(std::memory_order_acquire)) {
+        standalone_.setNoteFrequencyTable(&rtTuningHzBuf_.read());
+    } else {
+        standalone_.setNoteFrequencyTable(nullptr);
+    }
+
     standalone_.setMasterTuneRatio(tuneRatio);
+    standalone_.setPitchBendRangeOverride(rts.pitchBendRangeOverride);
     standalone_.setAuthenticDac(authDac);
     standalone_.setVintageDrift(rts.vintageDrift);
     standalone_.setVoiceSpread(rts.voiceSpread);
@@ -543,6 +640,8 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         const int fwTone = board_->currentFirmwareToneNumber();
         if (fwTone != rtLastFwTone_ && fwTone >= 1 && fwTone <= 50) {
             rtLastFwTone_ = fwTone;
+            pendingMidiBankMsb_.store(-1, std::memory_order_relaxed);
+            pendingMidiBankLsb_.store(-1, std::memory_order_relaxed);
             pendingMidiProgram_.store(fwTone - 1, std::memory_order_release);
         }
     } else {
@@ -598,11 +697,14 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const float* tapChans[2] = {outL, outR};
     bridge.tapAudioBlock(tapChans, numChannels > 1 ? 2 : 1, numSamples);
 
-    // Capture oscilloscope ring buffer
+    // Capture oscilloscope ring buffer (decimate by 2 at >= 44.1 kHz so 256 samples shows ~2 full bass/mid cycles)
     if (!freezeScopeForShot_) {
+        const int decim = (sampleRate_ >= 88000.0) ? 4 : ((sampleRate_ >= 40000.0) ? 2 : 1);
         for (int i = 0; i < numSamples; ++i) {
+            if ((rtScopeDecim_++ % decim) != 0)
+                continue;
             const float mono = (numChannels > 1) ? (0.5f * (outL[i] + outR[i])) : outL[i];
-            rtScopeRing_[static_cast<size_t>(rtScopeWritePos_)] = std::clamp(mono, -1.2f, 1.2f);
+            rtScopeRing_[static_cast<size_t>(rtScopeWritePos_)] = std::clamp(mono, -1.6f, 1.6f);
             rtScopeWritePos_ = (rtScopeWritePos_ + 1) & 255;
         }
     }
@@ -684,6 +786,7 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
             case UiCmd::Type::Panic: {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
+                clearActiveNoteMapRt();
                 standalone_.allSoundOff();
                 if (romReady)
                     board_->panic();
@@ -749,21 +852,36 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
         if (rts.midiChannelFilter > 0 && msg.getChannel() > 0 && msg.getChannel() != rts.midiChannelFilter)
             continue;
 
+        const int chIdx = std::clamp(msg.getChannel() - 1, 0, 15);
+        const uint8_t chBits = static_cast<uint8_t>(chIdx & 0x0F);
+
         if (msg.isNoteOn()) {
-            const int note = suite::applyScaleLock(msg.getNoteNumber(), rts.scaleLockRoot, scaleType);
+            const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
+            const int prevMapped = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
+            if (prevMapped >= 0) {
+                updateHeldMaskRt(prevMapped, false);
+                standalone_.noteOff(prevMapped);
+                if (romReady)
+                    board_->sendMidiShort(static_cast<uint8_t>(0x80 | chBits), static_cast<uint8_t>(prevMapped), 0u);
+            }
+            const int note = suite::applyScaleLock(rawNote, rts.scaleLockRoot, scaleType);
             const int vel = suite::shapeVelocity127(msg.getVelocity(), rts.velocityCurve);
+            rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)] = static_cast<int8_t>(note);
             updateHeldMaskRt(note, true);
             standalone_.noteOn(note, vel);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0x90 | ((msg.getChannel() - 1) & 0x0F)),
+                board_->sendMidiShort(static_cast<uint8_t>(0x90 | chBits),
                                       static_cast<uint8_t>(note),
                                       static_cast<uint8_t>(vel));
         } else if (msg.isNoteOff()) {
-            const int note = suite::applyScaleLock(msg.getNoteNumber(), rts.scaleLockRoot, scaleType);
+            const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
+            const int stored = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
+            rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)] = -1;
+            const int note = (stored >= 0) ? stored : suite::applyScaleLock(rawNote, rts.scaleLockRoot, scaleType);
             updateHeldMaskRt(note, false);
             standalone_.noteOff(note);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0x80 | ((msg.getChannel() - 1) & 0x0F)),
+                board_->sendMidiShort(static_cast<uint8_t>(0x80 | chBits),
                                       static_cast<uint8_t>(note),
                                       0u);
         } else if (msg.isPitchWheel()) {
@@ -771,7 +889,7 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             rtPitchBend14_ = pb;
             standalone_.setPitchBend14(pb);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xE0 | ((msg.getChannel() - 1) & 0x0F)),
+                board_->sendMidiShort(static_cast<uint8_t>(0xE0 | chBits),
                                       static_cast<uint8_t>(pb & 0x7F),
                                       static_cast<uint8_t>((pb >> 7) & 0x7F));
         } else if (msg.isChannelPressure()) {
@@ -780,25 +898,37 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             const int press = std::clamp(static_cast<int>(std::lround(shaped * 127.0f)), 0, 127);
             standalone_.setChannelPressure7(press);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | ((msg.getChannel() - 1) & 0x0F)),
+                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | chBits),
                                       static_cast<uint8_t>(press),
                                       0u);
         } else if (msg.isAftertouch()) {
+            const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
+            const int stored = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
+            const int note = (stored >= 0) ? stored : suite::applyScaleLock(rawNote, rts.scaleLockRoot, scaleType);
             const float shaped = suite::shapeCurve01(static_cast<float>(msg.getAfterTouchValue()) / 127.0f,
                                                      rts.aftertouchCurve);
             const int press = std::clamp(static_cast<int>(std::lround(shaped * 127.0f)), 0, 127);
-            standalone_.setPolyPressure7(msg.getNoteNumber(), press);
+            standalone_.setPolyPressure7(note, press);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | ((msg.getChannel() - 1) & 0x0F)),
+                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | chBits),
                                       static_cast<uint8_t>(press),
                                       0u);
         } else if (msg.isController()) {
             const int cc = msg.getControllerNumber();
             const int val = msg.getControllerValue();
 
+            if (cc == 0) {
+                rtBankMsb_ = val;
+                continue;
+            }
+            if (cc == 32) {
+                rtBankLsb_ = val;
+                continue;
+            }
             if (cc == 120) {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
+                clearActiveNoteMapRt();
                 standalone_.allSoundOff();
                 if (romReady)
                     board_->sendMidiShort(0xB0u, 120u, 0u);
@@ -807,6 +937,7 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             if (cc == 123) {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
+                clearActiveNoteMapRt();
                 standalone_.allNotesOff();
                 if (romReady)
                     board_->sendMidiShort(0xB0u, 123u, 0u);
@@ -844,6 +975,8 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                                       static_cast<uint8_t>(val));
         } else if (msg.isProgramChange() && !rts.ignoreProgramChange) {
             const int pc = std::clamp(msg.getProgramChangeNumber(), 0, k3::kTonesPerBank - 1);
+            pendingMidiBankMsb_.store(rtBankMsb_, std::memory_order_relaxed);
+            pendingMidiBankLsb_.store(rtBankLsb_, std::memory_order_relaxed);
             pendingMidiProgram_.store(pc, std::memory_order_release);
             if (romReady)
                 board_->sendMidiShort(static_cast<uint8_t>(0xC0 | ((msg.getChannel() - 1) & 0x0F)),
@@ -898,7 +1031,7 @@ void OpenAMK3Processor::publishSnapshotRt(bool romReady) noexcept {
     auto& snap = snapshotBuf_.writeSlot();
 
     snap.romLoaded = romLoaded_.load(std::memory_order_acquire);
-    snap.cartridgeMode = romReady ? board_->isCartridgeSelected() : cartridgeSelected_.load(std::memory_order_acquire);
+    snap.cartridgeMode = cartridgeSelected_.load(std::memory_order_acquire);
     snap.authenticDac = (authenticDacRaw_ == nullptr)
         || (authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
     snap.additiveExpanded = additiveExpanded_.load(std::memory_order_acquire);
@@ -1029,6 +1162,7 @@ void OpenAMK3Processor::selectBankPatch(const juce::String& bankId, int slotIdx)
     k3::AdditiveHarmonics bankHarmonics{};
     bool hasBankHarmonics = false;
     bool bankChanged = false;
+    bool isCartBank = false;
 
     {
         std::lock_guard<std::mutex> lock(bankMutex_);
@@ -1039,6 +1173,11 @@ void OpenAMK3Processor::selectBankPatch(const juce::String& bankId, int slotIdx)
             foundBank = true;
             bankChanged = (currentBankId_ != sb->id);
             currentBankId_ = sb->id;
+            isCartBank = (sb->id == kBankAlanMB || sb->kind == suite::BankKind::Cartridge);
+            if (isCartBank)
+                lastCartridgeBankId_ = sb->id;
+            else
+                lastInternalBankId_ = sb->id;
             raw = sb->tones[static_cast<size_t>(clampedSlot)];
             patchTitle = sb->names[static_cast<size_t>(clampedSlot)];
             cleanSlotRaw_ = raw;
@@ -1054,6 +1193,7 @@ void OpenAMK3Processor::selectBankPatch(const juce::String& bankId, int slotIdx)
     if (!foundBank)
         return;
 
+    cartridgeSelected_.store(isCartBank, std::memory_order_release);
     currentPatchIdx_.store(clampedSlot, std::memory_order_release);
     patchDirty_.store(false, std::memory_order_release);
 
@@ -1095,9 +1235,15 @@ void OpenAMK3Processor::selectHardwareBankTone(int bankAtoE0to4, int tone0to9) {
 }
 
 void OpenAMK3Processor::setCartridgeSelected(bool useCart) {
+    juce::String targetBankId;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        targetBankId = useCart ? lastCartridgeBankId_ : lastInternalBankId_;
+        if (findBank(targetBankId) == nullptr)
+            targetBankId = useCart ? kBankAlanMB : kBankAlanMA;
+    }
     cartridgeSelected_.store(useCart, std::memory_order_release);
-    sendUiSwitch(useCart ? k3::K3Switch::Cartridge : k3::K3Switch::Internal, true);
-    sendUiSwitch(useCart ? k3::K3Switch::Cartridge : k3::K3Switch::Internal, false);
+    selectBankPatch(targetBankId, currentPatchIdx_.load(std::memory_order_acquire));
 }
 
 void OpenAMK3Processor::stepPatch(int delta) {
@@ -1174,22 +1320,34 @@ void OpenAMK3Processor::revertCurrentPatch() {
 
 bool OpenAMK3Processor::saveCurrentPatchToUserBank(const juce::String& patchName,
                                                    const juce::String& category,
-                                                   bool createNewSlot)
+                                                   bool createNewSlot,
+                                                   const juce::String& preferredBankId)
 {
     const auto curPatch = buildPatchFromApvts();
     const auto packed = k3::packTone(curPatch);
     const auto harmonics = currentAdditiveHarmonics();
 
+    const auto root = userBanksRoot();
+    root.createDirectory();
+
     juce::File targetFile;
-    juce::String targetBankId;
+    std::array<k3::RawTone, k3::kTonesPerBank> tonesToSave{};
+    std::array<juce::String, k3::kTonesPerBank> namesToSave{};
     int targetSlot = std::clamp(currentPatchIdx_.load(std::memory_order_acquire), 0, k3::kTonesPerBank - 1);
+    juce::String formattedTitle;
 
     {
         std::lock_guard<std::mutex> lock(bankMutex_);
         StoredBank* userBank = nullptr;
-        if (!createNewSlot) {
+        if (preferredBankId.isNotEmpty()) {
+            if (auto* pref = findBankMut(preferredBankId)) {
+                if (!pref->readOnly && pref->kind == suite::BankKind::User)
+                    userBank = pref;
+            }
+        }
+        if (userBank == nullptr && !createNewSlot) {
             if (auto* cur = findBankMut(currentBankId_)) {
-                if (!cur->readOnly)
+                if (!cur->readOnly && cur->kind == suite::BankKind::User)
                     userBank = cur;
             }
         }
@@ -1201,54 +1359,336 @@ bool OpenAMK3Processor::saveCurrentPatchToUserBank(const juce::String& patchName
                 }
             }
         }
+
         if (userBank == nullptr) {
-            StoredBank created;
-            created.id = "k3_user_custom";
-            created.name = "User Bank";
-            created.kind = suite::BankKind::User;
-            created.readOnly = false;
-            created.sourceFile = userBanksRoot().getChildFile("User_Bank.syx");
-            if (const auto* cur = findBank(currentBankId_))
-                created.tones = cur->tones;
-            else
-                created.tones.fill(k3::packTone(k3::makeInitPatch()));
+            targetFile = root.getChildFile("User_Bank.syx");
+            tonesToSave.fill(k3::packTone(k3::makeInitPatch()));
             for (int i = 0; i < k3::kTonesPerBank; ++i)
-                created.names[static_cast<size_t>(i)] = formatNumberedPatchName(i, "User Tone");
-            banks_.push_back(std::move(created));
-            userBank = &banks_.back();
+                namesToSave[static_cast<size_t>(i)] = formatNumberedPatchName(i, "User Hybrid");
             targetSlot = 0;
+        } else {
+            targetFile = (userBank->sourceFile != juce::File())
+                ? userBank->sourceFile
+                : root.getChildFile(juce::File::createLegalFileName(userBank->name) + ".syx");
+            tonesToSave = userBank->tones;
+            namesToSave = userBank->names;
+            if (createNewSlot || userBank->id != currentBankId_) {
+                int chosen = -1;
+                const int startIdx = (userBank->id == currentBankId_)
+                    ? ((targetSlot + 1) % k3::kTonesPerBank)
+                    : 0;
+                for (int step = 0; step < k3::kTonesPerBank; ++step) {
+                    const int cand = (startIdx + step) % k3::kTonesPerBank;
+                    if (isDefaultUserSlotName(namesToSave[static_cast<size_t>(cand)])) {
+                        chosen = cand;
+                        break;
+                    }
+                }
+                targetSlot = (chosen >= 0) ? chosen : startIdx;
+            }
         }
 
-        const auto formattedTitle = formatNumberedPatchName(targetSlot, patchName.isEmpty() ? currentPatchName_ : patchName);
-        userBank->tones[static_cast<size_t>(targetSlot)] = packed;
-        userBank->names[static_cast<size_t>(targetSlot)] = formattedTitle;
-        userBank->harmonics = harmonics;
-        userBank->hasHarmonics = true;
-
-        currentBankId_ = userBank->id;
-        currentPatchName_ = formattedTitle;
-        cleanSlotRaw_ = packed;
-        targetBankId = userBank->id;
-        targetFile = userBank->sourceFile;
-
-        if (targetFile != juce::File()) {
-            targetFile.getParentDirectory().createDirectory();
-            const auto syx = k3::buildBankSysex(userBank->tones, &harmonics, false, 0);
-            targetFile.replaceWithData(syx.data(), syx.size());
-        }
+        formattedTitle = formatNumberedPatchName(targetSlot, patchName.isEmpty() ? currentPatchName_ : patchName);
+        tonesToSave[static_cast<size_t>(targetSlot)] = packed;
+        namesToSave[static_cast<size_t>(targetSlot)] = formattedTitle;
     }
 
+    targetFile.getParentDirectory().createDirectory();
+    const auto syx = k3::buildBankSysex(tonesToSave, &harmonics, false, 0);
+    const bool wroteOk = targetFile.replaceWithData(syx.data(), syx.size());
+    writeSidecarNamesFile(targetFile, namesToSave);
+
+    rescanUserBanks();
+    juce::String targetBankId;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        for (const auto& b : banks_) {
+            if (b.sourceFile == targetFile) {
+                targetBankId = b.id;
+                break;
+            }
+        }
+        if (targetBankId.isNotEmpty()) {
+            currentBankId_ = targetBankId;
+            lastInternalBankId_ = targetBankId;
+        }
+        currentPatchName_ = formattedTitle;
+        cleanSlotRaw_ = packed;
+    }
+
+    cartridgeSelected_.store(false, std::memory_order_release);
     currentPatchIdx_.store(targetSlot, std::memory_order_release);
     patchDirty_.store(false, std::memory_order_release);
-    rebuildPatchManager();
 
-    if (category.isNotEmpty() && category != "All") {
+    if (targetBankId.isNotEmpty() && category.isNotEmpty() && category != "All") {
         const auto uri = targetBankId + "::" + juce::String(targetSlot);
         auto meta = patchManager_.metadataFor(uri);
         meta.customCategory = category;
         patchManager_.setMetadata(uri, meta);
     }
-    return true;
+    publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
+    return wroteOk;
+}
+
+void OpenAMK3Processor::createUserBank(const juce::String& bankName) {
+    const auto clean = bankName.trim().isEmpty() ? juce::String("User Bank") : bankName.trim();
+    const auto root = userBanksRoot();
+    root.createDirectory();
+    auto dst = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    if (dst.existsAsFile())
+        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(clean), ".syx", true);
+
+    std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    tones.fill(k3::packTone(k3::makeInitPatch()));
+    for (int i = 0; i < k3::kTonesPerBank; ++i)
+        names[static_cast<size_t>(i)] = formatNumberedPatchName(i, "User Hybrid");
+
+    const auto harms = k3::makeDefaultAdditiveHarmonics();
+    const auto syx = k3::buildBankSysex(tones, &harms, false, 0);
+    dst.replaceWithData(syx.data(), syx.size());
+    writeSidecarNamesFile(dst, names);
+
+    rescanUserBanks();
+    juce::String newId;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        for (const auto& b : banks_) {
+            if (b.sourceFile == dst) {
+                newId = b.id;
+                break;
+            }
+        }
+    }
+    if (newId.isNotEmpty())
+        selectBankPatch(newId, 0);
+}
+
+void OpenAMK3Processor::renameUserBank(const juce::String& bankId, const juce::String& newName) {
+    const auto clean = newName.trim();
+    if (clean.isEmpty())
+        return;
+
+    juce::File oldFile;
+    std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    k3::AdditiveHarmonics harms{};
+    bool hasHarms = false;
+    bool wasCurrent = false;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        const auto* b = findBank(bankId);
+        if (b == nullptr || b->readOnly || b->kind != suite::BankKind::User)
+            return;
+        oldFile = b->sourceFile;
+        tones = b->tones;
+        names = b->names;
+        harms = b->harmonics;
+        hasHarms = b->hasHarmonics;
+        wasCurrent = (currentBankId_ == bankId);
+    }
+
+    const auto root = oldFile.existsAsFile() ? oldFile.getParentDirectory() : userBanksRoot();
+    root.createDirectory();
+    const auto newFile = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
+    if (newFile.replaceWithData(syx.data(), syx.size())) {
+        writeSidecarNamesFile(newFile, names);
+        if (oldFile.existsAsFile() && oldFile != newFile) {
+            oldFile.deleteFile();
+            sidecarNamesFileFor(oldFile).deleteFile();
+        }
+    }
+
+    rescanUserBanks();
+    if (wasCurrent) {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        for (const auto& b : banks_) {
+            if (b.sourceFile == newFile) {
+                currentBankId_ = b.id;
+                lastInternalBankId_ = b.id;
+                break;
+            }
+        }
+    }
+    publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
+}
+
+void OpenAMK3Processor::duplicateUserBank(const juce::String& bankId) {
+    std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    k3::AdditiveHarmonics harms{};
+    bool hasHarms = false;
+    juce::String baseName;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        const auto* b = findBank(bankId);
+        if (b == nullptr)
+            return;
+        tones = b->tones;
+        names = b->names;
+        harms = b->harmonics;
+        hasHarms = b->hasHarmonics;
+        baseName = b->name + " Copy";
+    }
+
+    const auto root = userBanksRoot();
+    root.createDirectory();
+    auto dst = root.getChildFile(juce::File::createLegalFileName(baseName) + ".syx");
+    if (dst.existsAsFile())
+        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(baseName), ".syx", true);
+
+    const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
+    dst.replaceWithData(syx.data(), syx.size());
+    writeSidecarNamesFile(dst, names);
+    rescanUserBanks();
+}
+
+void OpenAMK3Processor::deleteUserBank(const juce::String& bankId) {
+    juce::File oldFile;
+    bool wasCurrent = false;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        const auto* b = findBank(bankId);
+        if (b == nullptr || b->readOnly || b->kind != suite::BankKind::User)
+            return;
+        oldFile = b->sourceFile;
+        wasCurrent = (currentBankId_ == bankId);
+    }
+
+    if (oldFile.existsAsFile()) {
+        oldFile.deleteFile();
+        sidecarNamesFileFor(oldFile).deleteFile();
+    }
+
+    rescanUserBanks();
+    if (wasCurrent)
+        selectBankPatch(kBankAlanMA, 0);
+}
+
+void OpenAMK3Processor::renameUserPatch(const juce::String& bankId, int slotIndex, const juce::String& newName) {
+    if (slotIndex < 0 || slotIndex >= k3::kTonesPerBank || newName.trim().isEmpty())
+        return;
+
+    juce::File syxFile;
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        auto* b = findBankMut(bankId);
+        if (b == nullptr || b->readOnly)
+            return;
+        const auto formatted = formatNumberedPatchName(slotIndex, newName);
+        b->names[static_cast<size_t>(slotIndex)] = formatted;
+        if (currentBankId_ == bankId && currentPatchIdx_.load(std::memory_order_acquire) == slotIndex)
+            currentPatchName_ = formatted;
+        syxFile = b->sourceFile;
+        names = b->names;
+    }
+    writeSidecarNamesFile(syxFile, names);
+    rebuildPatchManager();
+    publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
+}
+
+void OpenAMK3Processor::duplicateUserPatch(const juce::String& bankId, int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= k3::kTonesPerBank)
+        return;
+
+    juce::File syxFile;
+    std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    k3::AdditiveHarmonics harms{};
+    bool hasHarms = false;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        auto* b = findBankMut(bankId);
+        if (b == nullptr || b->readOnly)
+            return;
+        int dstSlot = (slotIndex + 1) % k3::kTonesPerBank;
+        for (int step = 0; step < k3::kTonesPerBank; ++step) {
+            const int cand = (slotIndex + 1 + step) % k3::kTonesPerBank;
+            if (isDefaultUserSlotName(b->names[static_cast<size_t>(cand)])) {
+                dstSlot = cand;
+                break;
+            }
+        }
+        b->tones[static_cast<size_t>(dstSlot)] = b->tones[static_cast<size_t>(slotIndex)];
+        b->names[static_cast<size_t>(dstSlot)] = formatNumberedPatchName(
+            dstSlot, stripLeadingSlotNumber(b->names[static_cast<size_t>(slotIndex)]) + " Copy");
+        syxFile = b->sourceFile;
+        tones = b->tones;
+        names = b->names;
+        harms = b->harmonics;
+        hasHarms = b->hasHarmonics;
+    }
+    if (syxFile != juce::File()) {
+        const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
+        syxFile.replaceWithData(syx.data(), syx.size());
+        writeSidecarNamesFile(syxFile, names);
+    }
+    rebuildPatchManager();
+}
+
+void OpenAMK3Processor::deleteUserPatch(const juce::String& bankId, int slotIndex) {
+    if (slotIndex < 0 || slotIndex >= k3::kTonesPerBank)
+        return;
+
+    juce::File syxFile;
+    std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    std::array<juce::String, k3::kTonesPerBank> names{};
+    k3::AdditiveHarmonics harms{};
+    bool hasHarms = false;
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        auto* b = findBankMut(bankId);
+        if (b == nullptr || b->readOnly)
+            return;
+        b->tones[static_cast<size_t>(slotIndex)] = k3::packTone(k3::makeInitPatch());
+        b->names[static_cast<size_t>(slotIndex)] = formatNumberedPatchName(slotIndex, "User Hybrid");
+        if (currentBankId_ == bankId && currentPatchIdx_.load(std::memory_order_acquire) == slotIndex) {
+            currentPatchName_ = b->names[static_cast<size_t>(slotIndex)];
+            cleanSlotRaw_ = b->tones[static_cast<size_t>(slotIndex)];
+        }
+        syxFile = b->sourceFile;
+        tones = b->tones;
+        names = b->names;
+        harms = b->harmonics;
+        hasHarms = b->hasHarmonics;
+    }
+    if (syxFile != juce::File()) {
+        const auto syx = k3::buildBankSysex(tones, hasHarms ? &harms : nullptr, false, 0);
+        syxFile.replaceWithData(syx.data(), syx.size());
+        writeSidecarNamesFile(syxFile, names);
+    }
+    rebuildPatchManager();
+    publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
+}
+
+void OpenAMK3Processor::copyPatchToClipboard() {
+    clipboardPatch_ = buildPatchFromApvts();
+    clipboardHarmonics_ = currentAdditiveHarmonics();
+    clipboardPatchName_ = stripLeadingSlotNumber(currentDisplayPatchName());
+    hasClipboardPatch_ = true;
+}
+
+void OpenAMK3Processor::pastePatchFromClipboard() {
+    if (!hasClipboardPatch_)
+        return;
+    pushUndoSnapshot("paste_before");
+    syncApvtsFromPatch(clipboardPatch_);
+    standalone_.setPatch(clipboardPatch_);
+    setAllAdditiveHarmonics(clipboardHarmonics_, false);
+    {
+        std::lock_guard<std::mutex> lock(boardMutex_);
+        if (board_ && board_->hasRom())
+            board_->applyPatchImmediate(clipboardPatch_, currentPatchIdx_.load(std::memory_order_acquire));
+    }
+    if (clipboardPatchName_.isNotEmpty()) {
+        std::lock_guard<std::mutex> bLock(bankMutex_);
+        currentPatchName_ = formatNumberedPatchName(currentPatchIdx_.load(std::memory_order_acquire), clipboardPatchName_);
+    }
+    patchDirty_.store(true, std::memory_order_release);
+    pushUndoSnapshot("paste_after");
+    publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
 }
 
 void OpenAMK3Processor::setAdditiveHarmonic(int harmonicIndex0to127, uint8_t level0to31, bool pushUndo) {
@@ -1306,8 +1746,60 @@ k3::AdditiveHarmonics OpenAMK3Processor::currentAdditiveHarmonics() const noexce
 }
 
 bool OpenAMK3Processor::importSysexFile(const juce::File& file, juce::String& outMessage, bool toCartridge) {
+    if (!file.existsAsFile()) {
+        outMessage = "SysEx file does not exist.";
+        return false;
+    }
+
+    if (file.hasFileExtension(".zip")) {
+        const auto tmp = patchManager_.zipCacheDirectory().getChildFile(
+            "imp_" + juce::String::toHexString(static_cast<juce::int64>(file.getFullPathName().hashCode64())));
+        std::vector<juce::File> extracted;
+        suite::PatchBankManager::extractZipToFolder(file, tmp, extracted, ".syx;.names");
+        const auto root = userBanksRoot();
+        root.createDirectory();
+        int imported = 0;
+        juce::File lastSyx;
+        for (const auto& ef : extracted) {
+            if (ef.hasFileExtension(".names")) {
+                ef.copyFileTo(root.getChildFile(ef.getFileName()));
+                continue;
+            }
+            juce::MemoryBlock em;
+            k3::ParsedSysex check;
+            if (!ef.loadFileAsData(em) || !k3::parseK3Sysex(static_cast<const uint8_t*>(em.getData()), em.getSize(), check))
+                continue;
+            if (!check.hasBank && !check.hasSingleTone)
+                continue;
+            const auto dst = root.getChildFile(ef.getFileName());
+            if (ef.copyFileTo(dst)) {
+                lastSyx = dst;
+                ++imported;
+            }
+        }
+        if (imported > 0) {
+            rescanUserBanks();
+            juce::String targetId;
+            {
+                std::lock_guard<std::mutex> lock(bankMutex_);
+                for (const auto& b : banks_) {
+                    if (b.sourceFile == lastSyx) {
+                        targetId = b.id;
+                        break;
+                    }
+                }
+            }
+            if (targetId.isNotEmpty())
+                selectBankPatch(targetId, 0);
+            outMessage = "Imported " + juce::String(imported) + " K3 SysEx bank(s) from " + file.getFileName();
+            return true;
+        }
+        outMessage = "No valid K3 .syx files found in archive.";
+        return false;
+    }
+
     juce::MemoryBlock mb;
-    if (!file.existsAsFile() || !file.loadFileAsData(mb) || mb.getSize() == 0u) {
+    if (!file.loadFileAsData(mb) || mb.getSize() == 0u) {
         outMessage = "Could not read SysEx file.";
         return false;
     }
@@ -1330,36 +1822,63 @@ bool OpenAMK3Processor::importSysexFile(const juce::File& file, juce::String& ou
                     board_->loadCartridgeBank(parsed.bankTones, parsed.hasAdditiveWave ? &parsed.additiveHarmonics : nullptr);
             }
             patchManager_.setCartridgePath("cart_a", file.getFullPathName());
+
+            StoredBank imported;
+            imported.id = "k3_cart_" + juce::String::toHexString(
+                static_cast<juce::int64>(suite::fnv1a64(file.getFullPathName().toRawUTF8(),
+                                                        file.getFullPathName().getNumBytesAsUTF8())));
+            imported.name = file.getFileNameWithoutExtension();
+            imported.kind = suite::BankKind::Cartridge;
+            imported.readOnly = false;
+            imported.sourceFile = file;
+            imported.tones = parsed.bankTones;
+            for (int i = 0; i < k3::kTonesPerBank; ++i) {
+                const auto p = k3::unpackTone(imported.tones[static_cast<size_t>(i)]);
+                imported.names[static_cast<size_t>(i)] = k3::inferDescriptivePatchName(p, i);
+            }
+            readSidecarNamesIfPresent(file, imported.names);
+            if (parsed.hasAdditiveWave) {
+                imported.harmonics = parsed.additiveHarmonics;
+                imported.hasHarmonics = true;
+            }
+            const juce::String bankId = imported.id;
+            {
+                std::lock_guard<std::mutex> lock(bankMutex_);
+                if (auto* existing = findBankMut(bankId))
+                    *existing = std::move(imported);
+                else
+                    banks_.push_back(std::move(imported));
+            }
+            rebuildPatchManager();
+            selectBankPatch(bankId, 0);
+            pushUndoSnapshot("import_cart");
+            outMessage = "Loaded 50-tone K3 cartridge: " + file.getFileName();
+            return true;
         }
 
-        StoredBank imported;
-        imported.id = "k3_imp_" + juce::String::toHexString(
-            static_cast<juce::int64>(suite::fnv1a64(file.getFullPathName().toRawUTF8(),
-                                                    file.getFullPathName().getNumBytesAsUTF8())));
-        imported.name = file.getFileNameWithoutExtension();
-        imported.kind = (toCartridge || parsed.isCartridgeBank) ? suite::BankKind::Cartridge : suite::BankKind::User;
-        imported.readOnly = false;
-        imported.sourceFile = file;
-        imported.tones = parsed.bankTones;
-        for (int i = 0; i < k3::kTonesPerBank; ++i) {
-            const auto p = k3::unpackTone(imported.tones[static_cast<size_t>(i)]);
-            imported.names[static_cast<size_t>(i)] = k3::inferDescriptivePatchName(p, i);
-        }
-        if (parsed.hasAdditiveWave) {
-            imported.harmonics = parsed.additiveHarmonics;
-            imported.hasHarmonics = true;
+        // Persist imported user bank in userBanksRoot() so it survives restarts
+        const auto root = userBanksRoot();
+        root.createDirectory();
+        const auto dst = root.getChildFile(file.getFileName());
+        if (file != dst) {
+            file.copyFileTo(dst);
+            if (sidecarNamesFileFor(file).existsAsFile())
+                sidecarNamesFileFor(file).copyFileTo(sidecarNamesFileFor(dst));
         }
 
-        juce::String bankId = imported.id;
+        rescanUserBanks();
+        juce::String bankId;
         {
             std::lock_guard<std::mutex> lock(bankMutex_);
-            if (auto* existing = findBankMut(bankId))
-                *existing = std::move(imported);
-            else
-                banks_.push_back(std::move(imported));
+            for (const auto& b : banks_) {
+                if (b.sourceFile == dst) {
+                    bankId = b.id;
+                    break;
+                }
+            }
         }
-        rebuildPatchManager();
-        selectBankPatch(bankId, 0);
+        if (bankId.isNotEmpty())
+            selectBankPatch(bankId, 0);
         pushUndoSnapshot("import_bank");
         outMessage = "Imported 50-tone K3 bank: " + file.getFileName();
         return true;
@@ -1399,20 +1918,66 @@ bool OpenAMK3Processor::exportCurrentPatchSysex(const juce::File& file) const {
 }
 
 bool OpenAMK3Processor::exportCurrentBankSysex(const juce::File& file) const {
+    return exportBankByIdSysex(currentBankId(), file);
+}
+
+bool OpenAMK3Processor::exportBankByIdSysex(const juce::String& bankId, const juce::File& file) const {
     std::array<k3::RawTone, k3::kTonesPerBank> tones{};
+    k3::AdditiveHarmonics harms = currentAdditiveHarmonics();
+    bool isActiveBank = false;
     {
         std::lock_guard<std::mutex> lock(bankMutex_);
-        if (const auto* sb = findBank(currentBankId_))
+        const auto* sb = findBank(bankId.isEmpty() ? currentBankId_ : bankId);
+        if (sb != nullptr) {
             tones = sb->tones;
-        else
+            if (sb->hasHarmonics)
+                harms = sb->harmonics;
+            isActiveBank = (sb->id == currentBankId_);
+        } else {
             tones.fill(k3::packTone(buildPatchFromApvts()));
+        }
     }
-    const int curSlot = std::clamp(currentPatchIdx_.load(), 0, 49);
-    tones[static_cast<size_t>(curSlot)] = k3::packTone(buildPatchFromApvts());
-    const auto harms = currentAdditiveHarmonics();
+    if (isActiveBank) {
+        const int curSlot = std::clamp(currentPatchIdx_.load(), 0, 49);
+        tones[static_cast<size_t>(curSlot)] = k3::packTone(buildPatchFromApvts());
+        harms = currentAdditiveHarmonics();
+    }
     const auto syx = k3::buildBankSysex(tones, &harms, false, 0);
     file.getParentDirectory().createDirectory();
     return file.replaceWithData(syx.data(), syx.size());
+}
+
+bool OpenAMK3Processor::exportUserBanksZip(const juce::File& zipFile) const {
+    std::vector<std::pair<juce::String, juce::File>> diskFiles;
+    std::vector<std::pair<juce::String, juce::MemoryBlock>> memFiles;
+
+    if (patchManager_.databaseFile().existsAsFile())
+        diskFiles.emplace_back("patch-db.json", patchManager_.databaseFile());
+
+    {
+        std::lock_guard<std::mutex> lock(bankMutex_);
+        for (const auto& b : banks_) {
+            if (b.kind != suite::BankKind::User)
+                continue;
+            const auto legal = juce::File::createLegalFileName(b.name);
+            const auto syx = k3::buildBankSysex(b.tones, b.hasHarmonics ? &b.harmonics : nullptr, false, 0);
+            memFiles.emplace_back("UserBanks/" + legal + ".syx", juce::MemoryBlock(syx.data(), syx.size()));
+
+            juce::StringArray lines;
+            for (int i = 0; i < k3::kTonesPerBank; ++i)
+                lines.add(stripLeadingSlotNumber(b.names[static_cast<size_t>(i)]));
+            const auto namesTxt = lines.joinIntoString("\n") + "\n";
+            memFiles.emplace_back("UserBanks/" + legal + ".names",
+                                  juce::MemoryBlock(namesTxt.toRawUTF8(), static_cast<size_t>(namesTxt.getNumBytesAsUTF8())));
+        }
+        if (memFiles.empty()) {
+            const auto raw = k3::packTone(buildPatchFromApvts());
+            const auto syx = k3::buildSingleToneSysex(raw, std::clamp(currentPatchIdx_.load(), 0, 49), 0);
+            const auto legal = juce::File::createLegalFileName(currentPatchName_.isEmpty() ? "K3_Tone" : currentPatchName_);
+            memFiles.emplace_back("UserBanks/" + legal + ".syx", juce::MemoryBlock(syx.data(), syx.size()));
+        }
+    }
+    return suite::PatchBankManager::writeZipPack(zipFile, diskFiles, memFiles);
 }
 
 bool OpenAMK3Processor::exportAdditiveWaveSysex(const juce::File& file) const {
@@ -1634,10 +2199,112 @@ void OpenAMK3Processor::setKeybedVisible(bool visible) noexcept {
     settings_.keyboardVisible = visible;
 }
 
+void OpenAMK3Processor::clearActiveNoteMapRt() noexcept {
+    for (auto& chMap : rtActiveNoteMap_)
+        chMap.fill(-1);
+}
+
+void OpenAMK3Processor::rebuildCustomTuningTable() {
+    // Keep base TuningTable normalized to A4=440.0, fineCents=0.0 so masterTuneRatio applies live smoothly!
+    tuningTable_.resetTo12Tet(440.0, 0.0);
+    bool loaded = false;
+    if (settings_.tunFilePath.isNotEmpty()) {
+        const juce::File f(settings_.tunFilePath);
+        if (f.existsAsFile())
+            loaded = tuningTable_.loadTunText(f.loadFileAsString().toStdString());
+    } else if (settings_.sclFilePath.isNotEmpty()) {
+        const juce::File sf(settings_.sclFilePath);
+        if (sf.existsAsFile()) {
+            std::string kbmText;
+            if (settings_.kbmFilePath.isNotEmpty()) {
+                const juce::File kf(settings_.kbmFilePath);
+                if (kf.existsAsFile())
+                    kbmText = kf.loadFileAsString().toStdString();
+            }
+            loaded = tuningTable_.loadSclText(sf.loadFileAsString().toStdString(), kbmText);
+        }
+    }
+    auto& slot = rtTuningHzBuf_.writeSlot();
+    for (int n = 0; n < 128; ++n)
+        slot[static_cast<size_t>(n)] = tuningTable_.noteToHz(n);
+    rtTuningHzBuf_.publish();
+    hasCustomTuning_.store(loaded && tuningTable_.isCustomLoaded(), std::memory_order_release);
+}
+
+bool OpenAMK3Processor::loadScalaFile(const juce::File& file, juce::String& outError) {
+    if (!file.existsAsFile()) {
+        outError = "Scala file does not exist.";
+        return false;
+    }
+    suite::TuningTable probe;
+    std::string kbmText;
+    if (settings_.kbmFilePath.isNotEmpty()) {
+        const juce::File kf(settings_.kbmFilePath);
+        if (kf.existsAsFile())
+            kbmText = kf.loadFileAsString().toStdString();
+    }
+    if (!probe.loadSclText(file.loadFileAsString().toStdString(), kbmText)) {
+        outError = "Invalid Scala (.scl) file.";
+        return false;
+    }
+    settings_.sclFilePath = file.getFullPathName();
+    settings_.tunFilePath.clear();
+    rebuildCustomTuningTable();
+    if (lastSession_)
+        lastSession_->markDirty();
+    return true;
+}
+
+bool OpenAMK3Processor::loadKbmFile(const juce::File& file, juce::String& outError) {
+    if (!file.existsAsFile()) {
+        outError = "Keyboard mapping (.kbm) file does not exist.";
+        return false;
+    }
+    settings_.kbmFilePath = file.getFullPathName();
+    if (settings_.sclFilePath.isNotEmpty()) {
+        rebuildCustomTuningTable();
+        if (!hasCustomTuning_.load(std::memory_order_acquire)) {
+            outError = "Failed to apply .kbm with active .scl file.";
+            return false;
+        }
+    }
+    if (lastSession_)
+        lastSession_->markDirty();
+    return true;
+}
+
+bool OpenAMK3Processor::loadTunFile(const juce::File& file, juce::String& outError) {
+    if (!file.existsAsFile()) {
+        outError = "AnaMark (.tun) file does not exist.";
+        return false;
+    }
+    suite::TuningTable probe;
+    if (!probe.loadTunText(file.loadFileAsString().toStdString())) {
+        outError = "Invalid AnaMark (.tun) file.";
+        return false;
+    }
+    settings_.tunFilePath = file.getFullPathName();
+    settings_.sclFilePath.clear();
+    settings_.kbmFilePath.clear();
+    rebuildCustomTuningTable();
+    if (lastSession_)
+        lastSession_->markDirty();
+    return true;
+}
+
+void OpenAMK3Processor::resetTuningTo12Tet() {
+    settings_.sclFilePath.clear();
+    settings_.kbmFilePath.clear();
+    settings_.tunFilePath.clear();
+    rebuildCustomTuningTable();
+    if (lastSession_)
+        lastSession_->markDirty();
+}
+
 void OpenAMK3Processor::applyExtendedSettings(const suite::ExtendedSettings& s) {
     settings_ = s;
     keybedVisible_.store(settings_.keyboardVisible, std::memory_order_release);
-    tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
+    rebuildCustomTuningTable();
     if (auto* dacParam = apvts_.getParameter(k3_params::kAuthenticDacId)) {
         suppressParamListener_.store(true, std::memory_order_release);
         dacParam->setValueNotifyingHost(settings_.rt.authenticDac ? 1.0f : 0.0f);
@@ -1752,8 +2419,17 @@ void OpenAMK3Processor::pushUndoSnapshot(const juce::String& tag) {
 
 void OpenAMK3Processor::syncMessageThreadState() {
     const int pc = pendingMidiProgram_.exchange(-1, std::memory_order_acq_rel);
-    if (pc >= 0 && pc < k3::kTonesPerBank)
-        selectBankPatch(currentBankId(), pc);
+    if (pc < 0 || pc >= k3::kTonesPerBank)
+        return;
+    const int msb = pendingMidiBankMsb_.load(std::memory_order_relaxed);
+    const int lsb = pendingMidiBankLsb_.load(std::memory_order_relaxed);
+    juce::String targetBank = currentBankId();
+    if (msb >= 0 && lsb >= 0) {
+        const auto mapped = patchManager_.resolveMidiBank(msb, lsb);
+        if (mapped.isNotEmpty())
+            targetBank = mapped;
+    }
+    selectBankPatch(targetBank, pc);
 }
 
 void OpenAMK3Processor::setShowcaseState(const k3::K3Patch& p,
@@ -1771,17 +2447,19 @@ void OpenAMK3Processor::setShowcaseState(const k3::K3Patch& p,
         setAllAdditiveHarmonics(*optionalHarmonics, false);
     patchDirty_.store(false, std::memory_order_release);
 
-    // Pre-render a vibrant 6-voice stereo chord trace into rtScopeRing_ so screenshots look alive
-    std::array<float, 2048> preL{}, preR{};
+    // Pre-render a vibrant 6-voice stereo chord trace into rtScopeRing_ (decimated 2x = ~2 full waveform cycles, zero clip)
+    std::array<float, 2560> preL{}, preR{};
     standalone_.noteOn(60, 112);
     standalone_.noteOn(64, 108);
     standalone_.noteOn(67, 106);
     standalone_.noteOn(71, 102);
     standalone_.noteOn(74, 98);
     standalone_.noteOn(79, 96);
-    standalone_.render(preL.data(), preR.data(), 2048);
-    for (int i = 0; i < 256; ++i)
-        rtScopeRing_[static_cast<size_t>(i)] = std::clamp(1.25f * (preL[static_cast<size_t>(1792 + i)] + preR[static_cast<size_t>(1792 + i)]), -0.95f, 0.95f);
+    standalone_.render(preL.data(), preR.data(), static_cast<int>(preL.size()));
+    for (int i = 0; i < 256; ++i) {
+        const size_t idx = static_cast<size_t>(2048 + i * 2);
+        rtScopeRing_[static_cast<size_t>(i)] = 0.65f * (preL[idx] + preR[idx]);
+    }
     rtScopeWritePos_ = 0;
     freezeScopeForShot_ = freezeScope;
 
@@ -1789,7 +2467,7 @@ void OpenAMK3Processor::setShowcaseState(const k3::K3Patch& p,
     rtHeldHi_ = heldHi;
     rtPitchBend14_ = std::clamp(bend14, 0, 16383);
     rtModWheel7_ = std::clamp(mod7, 0, 127);
-    limiter_.process(preL.data() + 1792, preR.data() + 1792, 256);
+    limiter_.process(preL.data() + 2304, preR.data() + 2304, 256);
 
     publishSnapshotRt(false);
 }
@@ -1898,6 +2576,10 @@ void OpenAMK3Processor::setStateInformation(const void* data, int sizeInBytes) {
     if (xml == nullptr || !xml->hasTagName("OpenAMK3State"))
         return;
 
+    std::unique_ptr<suite::LastSessionState::ScopedSuppression> suppressSession;
+    if (lastSession_)
+        suppressSession = std::make_unique<suite::LastSessionState::ScopedSuppression>(*lastSession_);
+
     const float prevMasterDb = settings_.rt.masterVolumeDb;
     const int prevLimMode = settings_.rt.limiterMode;
     const bool wasMasterLocked = settings_.rt.lockMasterSection;
@@ -1971,6 +2653,9 @@ void OpenAMK3Processor::setStateInformation(const void* data, int sizeInBytes) {
 
     applyExtendedSettings(settings_);
     publishSnapshotRt(romLoaded_.load(std::memory_order_acquire));
+    suppressSession.reset();
+    if (lastSession_)
+        lastSession_->onExternalStateRestored();
 }
 
 juce::AudioProcessorEditor* OpenAMK3Processor::createEditor() {

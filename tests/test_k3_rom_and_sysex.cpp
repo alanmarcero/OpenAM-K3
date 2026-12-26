@@ -74,6 +74,10 @@ void testPatchSignMagnitudeAndSysexRoundTrip() {
     K3_CHECK(raw[30] == (0x80u | 9u));
     K3_CHECK(raw[31] == (0x80u | 6u));
     K3_CHECK(raw[18] == 14u); // VCF Low Cut sits at t[18]
+    // Verify 6P-16 verified nibble packing at t[27..29] (R7 = 31..36)
+    K3_CHECK(raw[27] == ((4u << 4) | 12u)); // (keyToVca << 4) | keyToVcf
+    K3_CHECK(raw[28] == ((9u << 4) | 5u));  // (pressToVcf << 4) | pressToBalance
+    K3_CHECK(raw[29] == ((8u << 4) | 3u));  // (pressToLfoOsc << 4) | pressToVca
 
     const auto u = k3::unpackTone(raw);
     for (int pNum = 1; pNum <= 39; ++pNum) {

@@ -60,12 +60,12 @@ struct K3Patch {
     uint8_t lfoToVcf = 0;        // Param 29: 0..31
     uint8_t lfoToVca = 0;        // Param 30: 0..31
 
-    // Touch Sensitivity (Aftertouch Pressure, Keyboard Tracking & Velocity)
-    uint8_t pressToBalance = 0;  // Param 31: 0..15 (t[27] low nibble)
-    uint8_t pressToVcf = 4;      // Param 32: 0..15 (t[27] high nibble)
-    uint8_t pressToVca = 0;      // Param 33: 0..15 (t[28] low nibble)
-    uint8_t keyToVcf = 8;        // Param 34: 0..15 (t[28] high nibble)
-    uint8_t keyToVca = 0;        // Param 35: 0..15 (t[29] low nibble)
+    // Touch Sensitivity (Keyboard Tracking, Aftertouch Pressure & Velocity — verified at L059C & L23A0..L2473)
+    uint8_t keyToVcf = 8;        // Param 31: 0..15 (t[27] low nibble)
+    uint8_t keyToVca = 0;        // Param 32: 0..15 (t[27] high nibble)
+    uint8_t pressToBalance = 0;  // Param 33: 0..15 (t[28] low nibble)
+    uint8_t pressToVcf = 4;      // Param 34: 0..15 (t[28] high nibble)
+    uint8_t pressToVca = 0;      // Param 35: 0..15 (t[29] low nibble)
     uint8_t pressToLfoOsc = 4;   // Param 36: 0..15 (t[29] high nibble)
     int8_t velToVcf = 6;         // Param 37: -15..+15 sign-magnitude (t[30])
     int8_t velToVca = 8;         // Param 38: -15..+15 sign-magnitude (t[31])

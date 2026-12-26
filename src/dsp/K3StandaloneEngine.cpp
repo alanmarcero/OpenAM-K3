@@ -544,7 +544,8 @@ void K3StandaloneEngine::render(float* outL, float* outR, int numSamples) noexce
     // 16' = -12 semi, 8' = 0 semi, 4' = +12 semi (matching 6P-16 verified A4=440 Hz @ 8', A4=220 Hz @ 16')
     const double osc1RangeSemi = (int(std::min<uint8_t>(patch_.osc1Range, 2u)) - 1) * 12.0;
     const double osc2DetuneSemi = double(patch_.osc2Coarse) + double(patch_.osc2Fine) * (1.0 / 32.0);
-    const double bendSemi = pitchBendNorm_ * double(patch_.pitchBendRange);
+    const double effBendRange = (pitchBendOverride_ > 0) ? double(pitchBendOverride_) : double(patch_.pitchBendRange);
+    const double bendSemi = pitchBendNorm_ * effBendRange;
     const double autoBendMaxSemi = double(patch_.autoBendDepth) * (24.0 / 31.0);
 
     const double baseCutoffOct = double(patch_.vcfCutoff) * (10.2 / 99.0);

@@ -307,48 +307,58 @@ void K3ScopeDisplay::paint(juce::Graphics& g) {
                juce::Justification::centredRight, true);
 
     // Miniature OSC 1 & OSC 2 single-cycle reference traces in bottom strip
+    const float refStripY = screen.getBottom() - 19.5f;
+    g.setColour(juce::Colour(0xff192630));
+    g.drawHorizontalLine(static_cast<int>(refStripY - 1.0f), screen.getX(), screen.getRight());
+    g.drawVerticalLine(static_cast<int>(screen.getCentreX()), refStripY + 1.0f, screen.getBottom() - 1.0f);
+
     auto drawMiniWave = [&](const std::array<float, 128>& wv, juce::Rectangle<float> area, juce::Colour col) {
         juce::Path p;
         for (int i = 0; i < 128; ++i) {
             const float x = area.getX() + (float(i) / 127.0f) * area.getWidth();
-            const float y = area.getCentreY() - std::clamp(wv[static_cast<size_t>(i)], -1.0f, 1.0f) * (area.getHeight() * 0.42f);
+            const float y = area.getCentreY() - std::clamp(wv[static_cast<size_t>(i)], -1.0f, 1.0f) * (area.getHeight() * 0.43f);
             if (i == 0) p.startNewSubPath(x, y); else p.lineTo(x, y);
         }
-        g.setColour(col.withAlpha(0.55f));
-        g.strokePath(p, juce::PathStrokeType(1.15f));
+        g.setColour(col.withAlpha(0.78f));
+        g.strokePath(p, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     };
-    drawMiniWave(osc1Wave_, {screen.getX() + 2.0f, screen.getBottom() - 18.0f, screen.getWidth() * 0.47f, 16.0f},
+    drawMiniWave(osc1Wave_, {screen.getX() + 3.0f, refStripY + 1.5f, screen.getWidth() * 0.46f, 17.0f},
                  juce::Colour(0xff24e0d0));
-    drawMiniWave(osc2Wave_, {screen.getRight() - screen.getWidth() * 0.47f - 2.0f, screen.getBottom() - 18.0f,
-                             screen.getWidth() * 0.47f, 16.0f},
+    drawMiniWave(osc2Wave_, {screen.getRight() - screen.getWidth() * 0.46f - 3.0f, refStripY + 1.5f,
+                             screen.getWidth() * 0.46f, 17.0f},
                  juce::Colour(0xfff5a43b));
 
-    // Main live stereo output phosphor waveform
+    // Main live stereo output phosphor waveform (window-peak auto-ranged so hot chords never flat-clip)
     const juce::Rectangle<float> waveArea(screen.getX(), screen.getY() + 13.0f,
-                                          screen.getWidth(), screen.getHeight() - 33.0f);
+                                          screen.getWidth(), screen.getHeight() - 35.0f);
 
     // Rising zero-crossing trigger for stable trace
     int trig = 0;
-    for (int i = 1; i < 128; ++i) {
+    for (int i = 1; i < 80; ++i) {
         if (scope_[static_cast<size_t>(i - 1)] <= 0.0f && scope_[static_cast<size_t>(i)] > 0.0f) {
             trig = i;
             break;
         }
     }
 
+    constexpr int kPts = 176;
+    float peak = 0.01f;
+    for (int i = 0; i < kPts; ++i)
+        peak = std::max(peak, std::abs(scope_[static_cast<size_t>((trig + i) & 255)]));
+    const float autoGain = (peak > 0.86f) ? (0.86f / peak) : 1.0f;
+
     juce::Path trace;
-    constexpr int kPts = 128;
     for (int i = 0; i < kPts; ++i) {
-        const float s = std::clamp(scope_[static_cast<size_t>((trig + i) & 255)], -1.0f, 1.0f);
+        const float s = std::clamp(scope_[static_cast<size_t>((trig + i) & 255)] * autoGain, -0.96f, 0.96f);
         const float x = waveArea.getX() + (float(i) / float(kPts - 1)) * waveArea.getWidth();
         const float y = waveArea.getCentreY() - s * (waveArea.getHeight() * 0.46f);
         if (i == 0) trace.startNewSubPath(x, y); else trace.lineTo(x, y);
     }
 
-    g.setColour(juce::Colour(0xff28f0dc).withAlpha(0.22f));
-    g.strokePath(trace, juce::PathStrokeType(3.4f));
-    g.setColour(juce::Colour(0xff5efaf0));
-    g.strokePath(trace, juce::PathStrokeType(1.5f));
+    g.setColour(juce::Colour(0xff28f0dc).withAlpha(0.24f));
+    g.strokePath(trace, juce::PathStrokeType(3.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour(juce::Colour(0xff6efcf2));
+    g.strokePath(trace, juce::PathStrokeType(1.55f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
 // ============================================================================
@@ -373,9 +383,9 @@ K3StudioDeck::K3StudioDeck(k3_plugin::OpenAMK3Processor& processor)
         "vcf_cutoff", "vcf_reso", "low_cut_hpf", "vcf_env", "vcf_attack", "vcf_decay", "vcf_sustain", "vcf_release",
         "vca_level", "vca_attack", "vca_decay", "vca_sustain", "vca_release",
         "chorus",
-        // Row 2 (14)
+        // Row 2 (14): LFO 25..30 | TOUCH 31..38 (6P-16 verified ascending hardware order)
         "lfo_shape", "lfo_speed", "delay_time", "lfo_to_osc", "lfo_to_vcf", "lfo_to_vca",
-        "vel_to_vcf", "vel_to_vca", "press_to_bal", "press_to_vcf", "press_to_vca", "press_to_lfo", "key_to_vcf", "key_to_vca"
+        "key_to_vcf", "key_to_vca", "press_to_bal", "press_to_vcf", "press_to_vca", "press_to_lfo", "vel_to_vcf", "vel_to_vca"
     };
 
     for (const char* id : kOrderedIds) {
