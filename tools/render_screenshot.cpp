@@ -31,10 +31,20 @@ int main(int argc, char* argv[]) {
 
     juce::File outPreview = juce::File::getCurrentWorkingDirectory().getChildFile("docs/screenshots/preview.png");
     juce::File outAdditive = juce::File::getCurrentWorkingDirectory().getChildFile("docs/screenshots/additive_deck.png");
-    if (argc >= 2)
-        outPreview = juce::File::getCurrentWorkingDirectory().getChildFile(argv[1]);
-    if (argc >= 3)
-        outAdditive = juce::File::getCurrentWorkingDirectory().getChildFile(argv[2]);
+    juce::String bashDirArg;
+    int posIdx = 0;
+    for (int i = 1; i < argc; ++i) {
+        const juce::String a(argv[i]);
+        if (a == "--bash-dir" && i + 1 < argc) {
+            bashDirArg = argv[++i];
+            continue;
+        }
+        if (posIdx == 0)
+            outPreview = juce::File::getCurrentWorkingDirectory().getChildFile(a);
+        else if (posIdx == 1)
+            outAdditive = juce::File::getCurrentWorkingDirectory().getChildFile(a);
+        ++posIdx;
+    }
 
     juce::TemporaryFile tempDir;
     tempDir.getFile().createDirectory();
@@ -97,6 +107,44 @@ int main(int argc, char* argv[]) {
                 outAdditive.getFullPathName().toRawUTF8(),
                 editor->getWidth(),
                 editor->getHeight());
+
+    if (bashDirArg.isNotEmpty()) {
+        const juce::File bDir(bashDirArg);
+        bDir.createDirectory();
+
+        editor->setZoomScale(1.0f);
+        editor->setKeybedVisible(true);
+        editor->setAdditiveExpanded(false);
+        editor->refreshFromProcessorNow();
+        saveComponentPng(*editor, bDir.getChildFile("k3_standard_100.png"));
+
+        editor->setAdditiveExpanded(true);
+        editor->refreshFromProcessorNow();
+        saveComponentPng(*editor, bDir.getChildFile("k3_additive_100.png"));
+
+        editor->setKeybedVisible(false);
+        editor->setAdditiveExpanded(false);
+        editor->refreshFromProcessorNow();
+        saveComponentPng(*editor, bDir.getChildFile("k3_nokeys_100.png"));
+
+        editor->setKeybedVisible(true);
+        editor->openPatchBrowser();
+        saveComponentPng(*editor, bDir.getChildFile("k3_patch_browser_100.png"));
+        editor->closePatchBrowser();
+
+        editor->openSettingsDialog();
+        static constexpr const char* kTabNames[6] = {"audio", "midi", "tuning", "interface", "postfx", "guide"};
+        for (int t = 0; t < 6; ++t) {
+            editor->setSettingsTabIndex(t);
+            saveComponentPng(*editor, bDir.getChildFile("k3_settings_" + juce::String(kTabNames[t]) + "_100.png"));
+        }
+        editor->closeSettingsDialog();
+
+        editor->setAdditiveExpanded(true);
+        editor->setZoomScale(0.75f);
+        editor->refreshFromProcessorNow();
+        saveComponentPng(*editor, bDir.getChildFile("k3_additive_075.png"));
+    }
 
     editor.reset();
     tempDir.getFile().deleteRecursively();

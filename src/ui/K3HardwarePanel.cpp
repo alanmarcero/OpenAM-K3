@@ -117,12 +117,15 @@ void K3AlphaDial::mouseDown(const juce::MouseEvent& e) {
             onContextMenu(e);
         return;
     }
+    if (!e.mods.isLeftButtonDown())
+        return;
+    dragging_ = true;
     lastDragY_ = e.position.y;
     dragAccumPx_ = 0.0f;
 }
 
 void K3AlphaDial::mouseDrag(const juce::MouseEvent& e) {
-    if (menuGesture_)
+    if (menuGesture_ || !dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         return;
     const float dy = lastDragY_ - e.position.y;
     lastDragY_ = e.position.y;
@@ -138,6 +141,13 @@ void K3AlphaDial::mouseDrag(const juce::MouseEvent& e) {
     }
 }
 
+void K3AlphaDial::mouseUp(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown())
+        return;
+    dragging_ = false;
+    menuGesture_ = false;
+}
+
 void K3AlphaDial::mouseDoubleClick(const juce::MouseEvent& e) {
     if (e.mods.isPopupMenu() || e.mods.isAltDown())
         return;
@@ -146,7 +156,7 @@ void K3AlphaDial::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void K3AlphaDial::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) {
-    if (std::abs(wheel.deltaY) < 1e-4f)
+    if (!scrollEnabled_ || std::abs(wheel.deltaY) < 1e-4f)
         return;
     const int step = (wheel.deltaY > 0.0f) ? 1 : -1;
     angleRad_ += float(step) * 0.22f;
@@ -441,6 +451,14 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
 
 K3HardwarePanel::~K3HardwarePanel() {
     setLookAndFeel(nullptr);
+}
+
+void K3HardwarePanel::setScrollWheelEnabled(bool enabled) {
+    ledDisplay_.setScrollWheelEnabled(enabled);
+    panelVolSlider_.setScrollWheelEnabled(enabled);
+    panelChorusSlider_.setScrollWheelEnabled(enabled);
+    unisonStrip_.setScrollWheelEnabled(enabled);
+    alphaDial_.setScrollWheelEnabled(enabled);
 }
 
 void K3HardwarePanel::selectParamGroup(int groupIdx) {

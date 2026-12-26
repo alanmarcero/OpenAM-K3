@@ -250,6 +250,7 @@ OpenAMK3Editor::OpenAMK3Editor(OpenAMK3Processor& processor)
 
     if (proc_.extendedSettings().tooltipsEnabled)
         tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, 550);
+    hardwarePanel_.setScrollWheelEnabled(proc_.extendedSettings().scrollWheelEnabled);
 
     setResizable(true, true);
     updateWindowBounds(userScale_);
@@ -691,6 +692,7 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
     suite::ExtendedSettingsDialog::Callbacks cb;
     cb.onSettingsChanged = [this](const suite::ExtendedSettings& s) {
         proc_.applyExtendedSettings(s);
+        hardwarePanel_.setScrollWheelEnabled(s.scrollWheelEnabled);
         const auto tbTheme = suite::ToolbarTheme::forTheme(s.theme, juce::Colour(0xff24c6c9));
         toolbar_.setTheme(tbTheme);
         if (patchBrowser_)
@@ -762,6 +764,11 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
 void OpenAMK3Editor::closeSettingsDialog() {
     if (settingsDialog_)
         settingsDialog_->setVisible(false);
+}
+
+void OpenAMK3Editor::setSettingsTabIndex(int idx) {
+    if (settingsDialog_)
+        settingsDialog_->setActiveTabIndex(idx);
 }
 
 void OpenAMK3Editor::browseLoadRom() {
@@ -987,6 +994,7 @@ void OpenAMK3Editor::syncQwertyKeys(const std::function<bool(int)>& isKeyDownFn,
     const bool modalOrTextActive = !forceEnable
         && ((patchBrowser_ && patchBrowser_->isVisible())
             || (settingsDialog_ && settingsDialog_->isVisible())
+            || juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0
             || dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr);
     const bool enabled = !modalOrTextActive
                       && (forceEnable
@@ -1010,22 +1018,33 @@ void OpenAMK3Editor::syncQwertyKeys(const std::function<bool(int)>& isKeyDownFn,
 }
 
 bool OpenAMK3Editor::keyPressed(const juce::KeyPress& key) {
+    const bool textFocused = dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr;
+    const bool modalOpen = juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0;
+    const bool browserOpen = patchBrowser_ && patchBrowser_->isVisible();
+    const bool settingsOpen = settingsDialog_ && settingsDialog_->isVisible();
+
     if (key.getKeyCode() == juce::KeyPress::escapeKey) {
-        if (patchBrowser_ && patchBrowser_->isVisible()) {
+        if (browserOpen) {
             closePatchBrowser();
             return true;
         }
-        if (settingsDialog_ && settingsDialog_->isVisible()) {
+        if (settingsOpen) {
             closeSettingsDialog();
             return true;
         }
-        proc_.triggerPanic();
-        showStatusToast("MIDI Panic - All Sound Off");
-        return true;
+        if (!textFocused && !modalOpen) {
+            proc_.triggerPanic();
+            releaseAllQwertyNotes();
+            showStatusToast("MIDI Panic - All Sound Off");
+            return true;
+        }
+        return false;
     }
 
-    if (key.getModifiers().isCommandDown()) {
-        if (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z') {
+    if ((key.getModifiers().isCommandDown() || key.getModifiers().isCtrlDown())
+        && !textFocused && !modalOpen && !browserOpen && !settingsOpen) {
+        if (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z'
+            || key.getTextCharacter() == 'Z' || key.getTextCharacter() == 'z') {
             if (key.getModifiers().isShiftDown())
                 proc_.redoEdit();
             else

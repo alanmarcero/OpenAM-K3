@@ -19,6 +19,7 @@ public:
 
     void updateFromSnapshot(const k3_plugin::UiSnapshot& snap);
     void releaseMouseNotes();
+    juce::Component& keysComponent() noexcept { return keysCanvas_; }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -74,6 +75,7 @@ private:
         uint64_t heldLo_ = 0u;
         uint64_t heldHi_ = 0u;
         int mouseNote_ = -1;
+        bool leftDragging_ = false;
     };
 
     k3_plugin::OpenAMK3Processor& proc_;

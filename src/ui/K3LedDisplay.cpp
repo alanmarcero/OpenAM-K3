@@ -266,7 +266,7 @@ void K3LedDisplay::paint(juce::Graphics& g) {
 }
 
 void K3LedDisplay::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || !e.mods.isLeftButtonDown())
         return;
     const float splitX = float(getWidth()) * 0.44f;
     if (e.position.x < splitX && onToneClicked)
@@ -274,7 +274,7 @@ void K3LedDisplay::mouseDown(const juce::MouseEvent& e) {
 }
 
 void K3LedDisplay::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) {
-    if (std::abs(wheel.deltaY) < 1e-4f || !onParamWheel)
+    if (!scrollEnabled_ || std::abs(wheel.deltaY) < 1e-4f || !onParamWheel)
         return;
     onParamWheel(wheel.deltaY > 0.0f ? 1 : -1);
 }

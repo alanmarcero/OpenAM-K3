@@ -46,6 +46,7 @@ public:
     void closePatchBrowser();
     void openSettingsDialog(int initialTabIndex = -1);
     void closeSettingsDialog();
+    void setSettingsTabIndex(int idx);
     void releaseAllQwertyNotes();
 
     // Test & screenshot accessors

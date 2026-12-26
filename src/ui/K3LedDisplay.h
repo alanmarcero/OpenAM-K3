@@ -19,6 +19,7 @@ public:
     std::function<void(int delta)> onParamWheel;
 
     void updateFromSnapshot(const k3_plugin::UiSnapshot& snap);
+    void setScrollWheelEnabled(bool en) noexcept { scrollEnabled_ = en; }
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
@@ -38,6 +39,7 @@ private:
     juce::String paramReadout_{"10 VCF CUTOFF : 62"};
     bool romLoaded_ = false;
     bool midiActive_ = false;
+    bool scrollEnabled_ = true;
 };
 
 } // namespace k3_ui

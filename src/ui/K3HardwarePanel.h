@@ -24,9 +24,11 @@ public:
     std::function<void(const juce::MouseEvent&)> onContextMenu;
 
     void setAngleRadians(float angleRad) noexcept;
+    void setScrollWheelEnabled(bool en) noexcept { scrollEnabled_ = en; }
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
     void mouseDoubleClick(const juce::MouseEvent& e) override;
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
 
@@ -35,6 +37,8 @@ private:
     float dragAccumPx_ = 0.0f;
     float lastDragY_ = 0.0f;
     bool menuGesture_ = false;
+    bool dragging_ = false;
+    bool scrollEnabled_ = true;
 };
 
 // Upper 1986 K3 Hardware Fascia (1180 x 236):
@@ -59,6 +63,7 @@ public:
     std::function<void(const std::vector<juce::String>& paramIds, juce::Component& anchor)> onParamGroupContextMenu;
 
     void updateFromSnapshot(const k3_plugin::UiSnapshot& snap);
+    void setScrollWheelEnabled(bool enabled);
     suite::AnalogUnisonStrip& unisonStrip() noexcept { return unisonStrip_; }
 
     void paint(juce::Graphics& g) override;

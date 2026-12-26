@@ -236,6 +236,48 @@ int main() {
     // 4. SUITE-039 menu-click guard
     auditMenuClickGuard();
 
+    // 4b. DM12-NEW-2 keybed interaction & Cmd+Z overlay guard
+    {
+        auto& keys = editor->keybed().keysComponent();
+        auto src = juce::Desktop::getInstance().getMainMouseSource();
+        juce::AudioBuffer<float> kbBuf(2, 128);
+        juce::MidiBuffer kbMidi;
+        const juce::Point<float> keyPt(140.0f, 70.0f);
+
+        const juce::MouseEvent lDown(src, keyPt, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &keys, &keys, juce::Time::getCurrentTime(),
+                                     keyPt, juce::Time::getCurrentTime(), 1, false);
+        keys.mouseDown(lDown);
+        proc.processBlock(kbBuf, kbMidi);
+        K3_CHECK(proc.readUiSnapshot().heldNotesLo != 0u || proc.readUiSnapshot().heldNotesHi != 0u);
+
+        const juce::MouseEvent rDown(src, keyPt, juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier),
+                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &keys, &keys, juce::Time::getCurrentTime(),
+                                     keyPt, juce::Time::getCurrentTime(), 1, false);
+        keys.mouseDown(rDown);
+        keys.mouseUp(rDown);
+        proc.processBlock(kbBuf, kbMidi);
+        K3_CHECK(proc.readUiSnapshot().heldNotesLo != 0u || proc.readUiSnapshot().heldNotesHi != 0u);
+
+        const juce::MouseEvent dragOff(src, {-15.0f, -15.0f}, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &keys, &keys, juce::Time::getCurrentTime(),
+                                       keyPt, juce::Time::getCurrentTime(), 1, true);
+        keys.mouseDrag(dragOff);
+        proc.processBlock(kbBuf, kbMidi);
+        K3_CHECK(proc.readUiSnapshot().heldNotesLo == 0u && proc.readUiSnapshot().heldNotesHi == 0u);
+        keys.mouseUp(dragOff);
+
+        if (auto* cutoff = proc.apvts().getParameter("vcf_cutoff")) {
+            proc.pushUndoSnapshot("pre");
+            cutoff->setValueNotifyingHost(cutoff->convertTo0to1(31.0f));
+            proc.pushUndoSnapshot("post");
+            editor->openPatchBrowser();
+            const bool handled = editor->keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 'z'));
+            K3_CHECK(!handled && proc.buildPatchFromApvts().vcfCutoff == 31);
+            editor->closePatchBrowser();
+        }
+    }
+
     // 5. SUITE-040 Drag WAV preview export
     {
         const juce::File wav = proc.renderPreviewWavFile();

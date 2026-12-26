@@ -43,14 +43,14 @@ void K3Keybed::WheelControl::applyMouseY(float y) {
 }
 
 void K3Keybed::WheelControl::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || !e.mods.isLeftButtonDown())
         return;
     dragging_ = true;
     applyMouseY(e.position.y);
 }
 
 void K3Keybed::WheelControl::mouseDrag(const juce::MouseEvent& e) {
-    if (dragging_)
+    if (dragging_ && !(e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         applyMouseY(e.position.y);
 }
 
@@ -66,7 +66,9 @@ void K3Keybed::WheelControl::releaseDrag() {
     }
 }
 
-void K3Keybed::WheelControl::mouseUp(const juce::MouseEvent&) {
+void K3Keybed::WheelControl::mouseUp(const juce::MouseEvent& e) {
+    if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     releaseDrag();
 }
 
@@ -154,6 +156,7 @@ void K3Keybed::KeysCanvas::setHeldMasks(uint64_t lo, uint64_t hi) noexcept {
 }
 
 void K3Keybed::KeysCanvas::releaseActiveMouseNote() {
+    leftDragging_ = false;
     if (mouseNote_ >= 0) {
         proc_.sendUiNoteOff(mouseNote_);
         proc_.sendUiChannelAftertouch(0);
@@ -166,6 +169,8 @@ int K3Keybed::KeysCanvas::noteAtPoint(juce::Point<float> pt, int& outVelocity) c
     const float w = float(getWidth());
     const float h = float(getHeight());
     if (w <= 10.0f || h <= 10.0f)
+        return -1;
+    if (pt.x < 0.0f || pt.x >= w || pt.y < 0.0f || pt.y >= h)
         return -1;
 
     constexpr int kNumWhite = 36; // C1..C6 inclusive
@@ -207,12 +212,13 @@ int K3Keybed::KeysCanvas::noteAtPoint(juce::Point<float> pt, int& outVelocity) c
 }
 
 void K3Keybed::KeysCanvas::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || !e.mods.isLeftButtonDown())
         return;
     int vel = 100;
     const int note = noteAtPoint(e.position, vel);
+    releaseActiveMouseNote();
+    leftDragging_ = true;
     if (note >= 0) {
-        releaseActiveMouseNote();
         mouseNote_ = note;
         proc_.sendUiNoteOn(note, vel);
         repaint();
@@ -220,22 +226,28 @@ void K3Keybed::KeysCanvas::mouseDown(const juce::MouseEvent& e) {
 }
 
 void K3Keybed::KeysCanvas::mouseDrag(const juce::MouseEvent& e) {
-    if (mouseNote_ < 0)
+    if (!leftDragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         return;
     int vel = 100;
     const int note = noteAtPoint(e.position, vel);
-    if (note >= 0 && note != mouseNote_) {
-        proc_.sendUiNoteOff(mouseNote_);
+    if (note != mouseNote_) {
+        if (mouseNote_ >= 0) {
+            proc_.sendUiNoteOff(mouseNote_);
+            proc_.sendUiChannelAftertouch(0);
+        }
         mouseNote_ = note;
-        proc_.sendUiNoteOn(note, vel);
+        if (note >= 0)
+            proc_.sendUiNoteOn(note, vel);
         repaint();
-    } else {
+    } else if (mouseNote_ >= 0) {
         const float pressNorm = std::clamp(e.position.y / std::max(1.0f, float(getHeight())), 0.0f, 1.0f);
         proc_.sendUiChannelAftertouch(static_cast<int>(std::lround(pressNorm * 127.0f)));
     }
 }
 
-void K3Keybed::KeysCanvas::mouseUp(const juce::MouseEvent&) {
+void K3Keybed::KeysCanvas::mouseUp(const juce::MouseEvent& e) {
+    if (!leftDragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     releaseActiveMouseNote();
 }
 
