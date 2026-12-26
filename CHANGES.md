@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.0.0 — Initial Release
+## v1.0.0 - Initial Release
 
 - **Cycle-Accurate 1986 K3 / K3m Hardware Motherboard Emulation (`src/hw/`)**:
   - 12.000 MHz 8031 (`Cpu8051`) executing `6P-16` firmware with Timer 0 `333.33 Hz` control/LED ISR and `31,250`-baud Timer 1 UART MIDI.
