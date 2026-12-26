@@ -18,13 +18,17 @@ constexpr int kQwertyKeys[25] = {
 suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMK3Editor& ed, OpenAMK3Processor& proc) {
     suite::SuiteToolbar::Callbacks cb;
     cb.onOpenBrowser = [&ed]() { ed.openPatchBrowser(); };
-    cb.onPrevPatch = [&proc]() { proc.stepPatch(-1); };
-    cb.onNextPatch = [&proc]() { proc.stepPatch(1); };
-    cb.onUndo = [&proc]() { proc.undoEdit(); };
-    cb.onRedo = [&proc]() { proc.redoEdit(); };
-    cb.onSelectAb = [&proc](int slot) { proc.selectAbSlot(slot); };
-    cb.onCopyAb = [&proc]() { proc.copyAbSlot(); };
-    cb.onPanic = [&proc]() { proc.triggerPanic(); };
+    cb.onPrevPatch = [&ed, &proc]() { proc.stepPatch(-1); ed.refreshFromProcessorNow(); };
+    cb.onNextPatch = [&ed, &proc]() { proc.stepPatch(1); ed.refreshFromProcessorNow(); };
+    cb.onUndo = [&ed, &proc]() { proc.undoEdit(); ed.refreshFromProcessorNow(); };
+    cb.onRedo = [&ed, &proc]() { proc.redoEdit(); ed.refreshFromProcessorNow(); };
+    cb.onSelectAb = [&ed, &proc](int slot) { proc.selectAbSlot(slot); ed.refreshFromProcessorNow(); };
+    cb.onCopyAb = [&ed, &proc]() { proc.copyAbSlot(); ed.refreshFromProcessorNow(); };
+    cb.onPanic = [&ed, &proc]() {
+        proc.triggerPanic();
+        ed.releaseAllQwertyNotes();
+        ed.keybed().releaseMouseNotes();
+    };
     cb.onMasterVolumeChanged = [&proc](float db) {
         auto s = proc.extendedSettings();
         s.rt.masterVolumeDb = db;
@@ -40,10 +44,11 @@ suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMK3Editor& ed, OpenAMK3
         s.rt.lockMasterSection = locked;
         proc.applyExtendedSettings(s);
     };
-    cb.onTogglePostFx = [&proc]() {
+    cb.onTogglePostFx = [&ed, &proc]() {
         auto s = proc.extendedSettings();
         s.rt.postFx.enabled = !s.rt.postFx.enabled;
         proc.applyExtendedSettings(s);
+        ed.refreshFromProcessorNow();
     };
     cb.onZoomSelected = [&ed](float scale) { ed.setZoomScale(scale); };
     cb.onToggleKeyboard = [&ed]() { ed.setKeybedVisible(!ed.isKeybedVisible()); };
@@ -194,6 +199,8 @@ OpenAMK3Editor::OpenAMK3Editor(OpenAMK3Processor& processor)
                  "Toggle authentic 1986 8-bit companded digital wave DAC warmth & headroom saturation (right-click for CC / Lock / Value)",
                  teal);
     dacBtn_.onClick = [this]() {
+        if (proc_.midiCc().isLocked(k3_params::kAuthenticDacId))
+            return;
         if (auto* p = proc_.apvts().getParameter(k3_params::kAuthenticDacId)) {
             p->beginChangeGesture();
             p->setValueNotifyingHost(p->getValue() < 0.5f ? 1.0f : 0.0f);
@@ -253,7 +260,17 @@ OpenAMK3Editor::OpenAMK3Editor(OpenAMK3Processor& processor)
 OpenAMK3Editor::~OpenAMK3Editor() {
     stopTimer();
     releaseAllQwertyNotes();
+    if (browserAuditionActive_) {
+        browserAuditionActive_ = false;
+        proc_.sendUiNoteOff(60);
+    }
     keybed_.releaseMouseNotes();
+    juce::PopupMenu::dismissAllActiveMenus();
+    fileChooser_.reset();
+    settingsDialog_.reset();
+    patchBrowser_.reset();
+    tooltipWindow_.reset();
+    setConstrainer(nullptr);
     loadRomBtn_.setLookAndFeel(nullptr);
     importSyxBtn_.setLookAndFeel(nullptr);
     saveSyxBtn_.setLookAndFeel(nullptr);
@@ -310,6 +327,7 @@ void OpenAMK3Editor::setZoomScale(float scale) {
 }
 
 void OpenAMK3Editor::updateWindowBounds(float desiredScale) {
+    inResizeGuard_ = true;
     const int logH = currentLogicalHeight();
     constrainer_.setFixedAspectRatio(double(kLogicalW) / double(logH));
     constrainer_.setSizeLimits(juce::roundToInt(kLogicalW * 0.5f),
@@ -317,15 +335,22 @@ void OpenAMK3Editor::updateWindowBounds(float desiredScale) {
                                juce::roundToInt(kLogicalW * 2.0f),
                                juce::roundToInt(logH * 2.0f));
     setConstrainer(&constrainer_);
+    toolbar_.setZoomPercent(juce::roundToInt(desiredScale * 100.0f));
     setSize(juce::roundToInt(float(kLogicalW) * desiredScale),
             juce::roundToInt(float(logH) * desiredScale));
+    inResizeGuard_ = false;
 }
 
 void OpenAMK3Editor::resized() {
     const int logH = currentLogicalHeight();
     stage_.setBounds(0, 0, kLogicalW, logH);
-    const float sx = float(getWidth()) / float(kLogicalW);
-    const float sy = float(getHeight()) / float(logH);
+    const float sx = (getWidth() > 0) ? (float(getWidth()) / float(kLogicalW)) : 1.0f;
+    const float sy = (getHeight() > 0) ? (float(getHeight()) / float(logH)) : 1.0f;
+    if (!inResizeGuard_ && getWidth() > 0) {
+        userScale_ = std::clamp(std::min(sx, sy), 0.5f, 2.0f);
+        proc_.extendedSettings().uiScale = userScale_;
+        toolbar_.setZoomPercent(juce::roundToInt(userScale_ * 100.0f));
+    }
     stage_.setTransform(juce::AffineTransform::scale(sx, sy));
     layoutStage();
 }
@@ -552,8 +577,14 @@ void OpenAMK3Editor::openPatchBrowser() {
             proc_.pushUndoSnapshot("browser_load");
             refreshFromProcessorNow();
         };
-        cb.onAutoAudition = [this]() { proc_.sendUiNoteOn(60, 102); };
-        cb.onStopAudition = [this]() { proc_.sendUiNoteOff(60); };
+        cb.onAutoAudition = [this]() {
+            browserAuditionActive_ = true;
+            proc_.sendUiNoteOn(60, 102);
+        };
+        cb.onStopAudition = [this]() {
+            browserAuditionActive_ = false;
+            proc_.sendUiNoteOff(60);
+        };
         cb.onSavePatch = [this](const juce::String& name, const juce::String& cat) {
             const auto prefBank = patchBrowser_ ? patchBrowser_->selectedUserBankId() : juce::String{};
             proc_.saveCurrentPatchToUserBank(name, cat, false, prefBank);
@@ -645,6 +676,10 @@ void OpenAMK3Editor::openPatchBrowser() {
 }
 
 void OpenAMK3Editor::closePatchBrowser() {
+    if (browserAuditionActive_) {
+        browserAuditionActive_ = false;
+        proc_.sendUiNoteOff(60);
+    }
     if (patchBrowser_)
         patchBrowser_->setVisible(false);
 }
@@ -736,19 +771,21 @@ void OpenAMK3Editor::browseLoadRom() {
         "*.zip;*.bin;*.rom;*.BIN;*.ROM");
     fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
                               | juce::FileBrowserComponent::canSelectDirectories,
-        [this](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this)](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             const auto f = fc.getResult();
             if (f == juce::File())
                 return;
             juce::String msg;
-            if (proc_.loadRomFileOrDir(f, msg)) {
-                showStatusToast(msg);
-                if (settingsDialog_ && settingsDialog_->isVisible())
-                    openSettingsDialog();
+            if (safe->proc_.loadRomFileOrDir(f, msg)) {
+                safe->showStatusToast(msg);
+                if (safe->settingsDialog_ && safe->settingsDialog_->isVisible())
+                    safe->openSettingsDialog();
             } else {
-                showStatusToast(msg);
+                safe->showStatusToast(msg);
             }
-            refreshFromProcessorNow();
+            safe->refreshFromProcessorNow();
         });
 }
 
@@ -760,19 +797,21 @@ void OpenAMK3Editor::browseImportSysex(bool toCartridge) {
     const int flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
                     | (toCartridge ? 0 : juce::FileBrowserComponent::canSelectMultipleItems);
     fileChooser_->launchAsync(flags,
-        [this, toCartridge](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this), toCartridge](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             const auto results = fc.getResults();
             if (results.isEmpty())
                 return;
             juce::String lastMsg;
             for (const auto& f : results) {
                 if (f.existsAsFile())
-                    proc_.importSysexFile(f, lastMsg, toCartridge);
+                    safe->proc_.importSysexFile(f, lastMsg, toCartridge);
             }
-            if (patchBrowser_ && patchBrowser_->isVisible())
-                patchBrowser_->reload();
-            showStatusToast(lastMsg);
-            refreshFromProcessorNow();
+            if (safe->patchBrowser_ && safe->patchBrowser_->isVisible())
+                safe->patchBrowser_->reload();
+            safe->showStatusToast(lastMsg);
+            safe->refreshFromProcessorNow();
         });
 }
 
@@ -786,13 +825,15 @@ void OpenAMK3Editor::browseExportBankById(const juce::String& bankId) {
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defName),
         "*.syx");
     fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this, bankId](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this), bankId](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             auto f = fc.getResult();
             if (f == juce::File())
                 return;
             f = f.withFileExtension(".syx");
-            const bool ok = proc_.exportBankByIdSysex(bankId, f);
-            showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export SysEx");
+            const bool ok = safe->proc_.exportBankByIdSysex(bankId, f);
+            safe->showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export SysEx");
         });
 }
 
@@ -802,13 +843,15 @@ void OpenAMK3Editor::browseExportZipPack() {
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenAM-K3_UserBanks.zip"),
         "*.zip");
     fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this)](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             auto f = fc.getResult();
             if (f == juce::File())
                 return;
             f = f.withFileExtension(".zip");
-            const bool ok = proc_.exportUserBanksZip(f);
-            showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export .zip pack");
+            const bool ok = safe->proc_.exportUserBanksZip(f);
+            safe->showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export .zip pack");
         });
 }
 
@@ -817,28 +860,33 @@ void OpenAMK3Editor::browseSaveSysex() {
     m.addItem(1, "Export Current Single Tone + Additive Wave (.syx)");
     m.addItem(2, "Export 50-Tone Bulk Bank + Additive Wave (.syx)");
     m.addItem(3, "Export Full 128-Harmonic Additive Wave (.syx)");
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&saveSyxBtn_),
-        [this](int sel) {
-            if (sel <= 0)
+    juce::Component* anchor = (patchBrowser_ && patchBrowser_->isVisible())
+        ? static_cast<juce::Component*>(patchBrowser_.get())
+        : static_cast<juce::Component*>(&saveSyxBtn_);
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(anchor),
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this)](int sel) {
+            if (safe == nullptr || sel <= 0)
                 return;
             const juce::String defName = (sel == 2) ? "OpenAM_K3_Bank.syx"
                                        : ((sel == 3) ? "OpenAM_K3_Wave32.syx"
-                                                     : (juce::File::createLegalFileName(proc_.currentDisplayPatchName()) + ".syx"));
-            fileChooser_ = std::make_unique<juce::FileChooser>(
+                                                     : (juce::File::createLegalFileName(safe->proc_.currentDisplayPatchName()) + ".syx"));
+            safe->fileChooser_ = std::make_unique<juce::FileChooser>(
                 "Export K3 SysEx (.syx)",
                 juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defName),
                 "*.syx");
-            fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                [this, sel](const juce::FileChooser& fc) {
+            safe->fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                [safe, sel](const juce::FileChooser& fc) {
+                    if (safe == nullptr)
+                        return;
                     auto f = fc.getResult();
                     if (f == juce::File())
                         return;
                     if (!f.hasFileExtension(".syx"))
                         f = f.withFileExtension(".syx");
-                    const bool ok = (sel == 2) ? proc_.exportCurrentBankSysex(f)
-                                  : ((sel == 3) ? proc_.exportAdditiveWaveSysex(f)
-                                                : proc_.exportCurrentPatchSysex(f));
-                    showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export SysEx");
+                    const bool ok = (sel == 2) ? safe->proc_.exportCurrentBankSysex(f)
+                                  : ((sel == 3) ? safe->proc_.exportAdditiveWaveSysex(f)
+                                                : safe->proc_.exportCurrentPatchSysex(f));
+                    safe->showStatusToast(ok ? ("Exported " + f.getFileName()) : "Failed to export SysEx");
                 });
         });
 }
@@ -849,10 +897,12 @@ void OpenAMK3Editor::browseBackupSram() {
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenAM_K3_NVRAM.sram"),
         "*.sram;*.bin");
     fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this)](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             const auto f = fc.getResult();
             if (f != juce::File())
-                showStatusToast(proc_.backupSram(f) ? "Backed up 4KB SRAM" : "Load Hardware ROM before SRAM backup");
+                safe->showStatusToast(safe->proc_.backupSram(f) ? "Backed up 4KB SRAM" : "Load Hardware ROM before SRAM backup");
         });
 }
 
@@ -862,12 +912,14 @@ void OpenAMK3Editor::browseRestoreSram() {
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.sram;*.bin");
     fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safe = juce::Component::SafePointer<OpenAMK3Editor>(this)](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
             const auto f = fc.getResult();
             if (f != juce::File()) {
-                const bool ok = proc_.restoreSram(f);
-                showStatusToast(ok ? "Restored 4KB SRAM" : "Invalid SRAM file or ROM not loaded");
-                refreshFromProcessorNow();
+                const bool ok = safe->proc_.restoreSram(f);
+                safe->showStatusToast(ok ? "Restored 4KB SRAM" : "Invalid SRAM file or ROM not loaded");
+                safe->refreshFromProcessorNow();
             }
         });
 }
@@ -932,9 +984,14 @@ void OpenAMK3Editor::syncQwertyKeys(const std::function<bool(int)>& isKeyDownFn,
                                     juce::ModifierKeys mods,
                                     bool forceEnable)
 {
-    const bool enabled = forceEnable
-                      || proc_.extendedSettings().qwertyCaptureEnabled
-                      || (proc_.wrapperType == juce::AudioProcessor::wrapperType_Standalone);
+    const bool modalOrTextActive = !forceEnable
+        && ((patchBrowser_ && patchBrowser_->isVisible())
+            || (settingsDialog_ && settingsDialog_->isVisible())
+            || dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr);
+    const bool enabled = !modalOrTextActive
+                      && (forceEnable
+                          || proc_.extendedSettings().qwertyCaptureEnabled
+                          || (proc_.wrapperType == juce::AudioProcessor::wrapperType_Standalone));
     if (!enabled || mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) {
         releaseAllQwertyNotes();
         return;

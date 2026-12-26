@@ -536,7 +536,10 @@ bool OpenAMK3Processor::isBusesLayoutSupported(const BusesLayout& layouts) const
 }
 
 void OpenAMK3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
     buffer.clear();
+    UiCmd dropped;
+    while (uiQueue_.pop(dropped)) {}
     if (!bypassReleased_) {
         bypassReleased_ = true;
         standalone_.allSoundOff();
@@ -553,7 +556,6 @@ void OpenAMK3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, j
         clearActiveNoteMapRt();
         publishSnapshotRt(false);
     }
-    midiMessages.clear();
 }
 
 void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
@@ -2117,7 +2119,7 @@ void OpenAMK3Processor::stepActiveParamValue(int delta) {
         return;
     const int pNum = activeParamNum_.load(std::memory_order_acquire);
     const auto* spec = k3_params::findSpecByK3Num(pNum);
-    if (spec == nullptr)
+    if (spec == nullptr || midiCc_.isLocked(spec->id))
         return;
     auto* param = apvts_.getParameter(spec->id);
     if (param == nullptr)

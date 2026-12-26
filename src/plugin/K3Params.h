@@ -240,11 +240,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::AudioParameterFloatAttributes()
             .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v * 100.0f)) + "%"; })
             .withValueFromStringFunction([](const juce::String& txt) {
-                const auto clean = txt.trim();
-                const float raw = clean.trimCharactersAtEnd("% ").getFloatValue();
-                if (clean.containsChar('%') || raw > 1.001f)
-                    return std::clamp(raw * 0.01f, 0.0f, 1.0f);
-                return std::clamp(raw, 0.0f, 1.0f);
+                return std::clamp(txt.trim().trimCharactersAtEnd("% ").getFloatValue() * 0.01f, 0.0f, 1.0f);
             })));
 
     layout.add(std::make_unique<juce::AudioParameterBool>(

@@ -32,6 +32,7 @@ private:
         std::function<void(float norm01)> onValueChanged;
 
         void setNormalizedValue(float norm01) noexcept;
+        void releaseDrag();
         void paint(juce::Graphics& g) override;
         void mouseDown(const juce::MouseEvent& e) override;
         void mouseDrag(const juce::MouseEvent& e) override;

@@ -91,8 +91,12 @@ void auditMenuClickGuard() {
     const juce::MouseEvent rightDown(src, {10.0f, 10.0f}, juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier),
                                      0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
                                      {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
+    const juce::MouseEvent rightDrag(src, {12.0f, 11.0f}, juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier),
+                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
+                                     {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
     btn.mouseDown(rightDown);
-    btn.mouseUp(rightDown);
+    btn.mouseDrag(rightDrag);
+    btn.mouseUp(rightDrag);
     K3_CHECK(leftClicks == 0);
     K3_CHECK(contextMenus == 1);
 
@@ -100,8 +104,13 @@ void auditMenuClickGuard() {
                                    juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::altModifier),
                                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
                                    {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
+    const juce::MouseEvent altDrag(src, {12.0f, 11.0f},
+                                   juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::altModifier),
+                                   0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &btn, &btn, juce::Time::getCurrentTime(),
+                                   {10.0f, 10.0f}, juce::Time::getCurrentTime(), 1, false);
     btn.mouseDown(altDown);
-    btn.mouseUp(altDown);
+    btn.mouseDrag(altDrag);
+    btn.mouseUp(altDrag);
     K3_CHECK(leftClicks == 0);
     K3_CHECK(contextMenus == 2);
 }
@@ -186,6 +195,43 @@ int main() {
     auditTooltipsRecursive(editor->stageComponent(), tipsExpanded);
     K3_CHECK(checkedExpanded > checkedStandard);
     K3_CHECK(tipsExpanded > tipsStandard);
+
+    // Multi-scale (0.75x..2.0x) resize & overlap/tooltip audit + MidiCcMapping direct value entry
+    K3_CHECK(editor->isResizable());
+    for (float scale : {0.75f, 1.0f, 1.25f, 1.5f, 2.0f}) {
+        editor->setZoomScale(scale);
+        K3_CHECK(editor->getWidth() == juce::roundToInt(1180.0f * scale));
+        int chk = 0;
+        int tp = 0;
+        auditNoSiblingOverlaps(editor->stageComponent(), chk);
+        auditTooltipsRecursive(editor->stageComponent(), tp);
+        K3_CHECK(chk > 100 && tp >= 70);
+    }
+    editor->setZoomScale(1.0f);
+
+    {
+        K3_CHECK(proc.midiCc().applyTextValue(k3_params::kMasterVolId, "50%"));
+        K3_CHECK(proc.apvts().getParameter(k3_params::kMasterVolId)->getCurrentValueAsText() == "50%");
+        K3_CHECK(proc.midiCc().applyTextValue("osc2_coarse", "0"));
+        K3_CHECK(proc.apvts().getParameter("osc2_coarse")->getCurrentValueAsText() == "0 st");
+
+        // Verify MidiCcMapping::parseParameterTextToNormalized handles dB parameters ("0" -> 0.0 dB, "-6 dB" -> -6.0 dB)
+        juce::AudioParameterFloat dbProbe(
+            juce::ParameterID{"probe_db", 1}, "Probe Gain",
+            juce::NormalisableRange<float>(-36.0f, 6.0f, 0.1f), 0.0f,
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float v, int) {
+                    const float c = (std::abs(v) < 0.05f) ? 0.0f : v;
+                    return (c > 0.0f ? "+" : "") + juce::String(c, 1) + " dB";
+                })
+                .withValueFromStringFunction([](const juce::String& s) {
+                    return s.retainCharacters("0123456789.-+").getFloatValue();
+                }));
+        const float nZero = MidiCcMapping::parseParameterTextToNormalized(dbProbe, "0");
+        K3_CHECK(std::abs(dbProbe.convertFrom0to1(nZero) - 0.0f) < 0.11f);
+        const float nMinus6 = MidiCcMapping::parseParameterTextToNormalized(dbProbe, "-6 dB");
+        K3_CHECK(std::abs(dbProbe.convertFrom0to1(nMinus6) - (-6.0f)) < 0.11f);
+    }
 
     // 4. SUITE-039 menu-click guard
     auditMenuClickGuard();

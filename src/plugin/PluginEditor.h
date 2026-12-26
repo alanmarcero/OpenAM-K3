@@ -46,6 +46,7 @@ public:
     void closePatchBrowser();
     void openSettingsDialog(int initialTabIndex = -1);
     void closeSettingsDialog();
+    void releaseAllQwertyNotes();
 
     // Test & screenshot accessors
     juce::Component& stageComponent() noexcept { return stage_; }
@@ -101,7 +102,6 @@ private:
     void updateWindowBounds(float desiredScale);
     void paintStageBackground(juce::Graphics& g) const;
     void showStatusToast(const juce::String& msg);
-    void releaseAllQwertyNotes();
     juce::String buildHoveredParamSummary() const;
 
     void browseLoadRom();
@@ -140,6 +140,8 @@ private:
     juce::String toastText_;
     int toastTicks_ = 0;
     float userScale_ = 1.0f;
+    bool inResizeGuard_ = false;
+    bool browserAuditionActive_ = false;
     bool additiveExpanded_ = false;
     bool keybedVisible_ = true;
     bool dragOver_ = false;

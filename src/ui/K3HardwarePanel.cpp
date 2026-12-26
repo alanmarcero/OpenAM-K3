@@ -324,6 +324,8 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
 
     stylePad(portaBtn_, "Portamento On", "Toggle Portamento pitch glide (right-click for CC / Lock / Value)", tealOn);
     portaBtn_.onClick = [this]() {
+        if (proc_.midiCc().isLocked("porta_on"))
+            return;
         if (auto* p = proc_.apvts().getParameter("porta_on")) {
             p->beginChangeGesture();
             p->setValueNotifyingHost(p->getValue() < 0.5f ? 1.0f : 0.0f);
@@ -338,6 +340,8 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
 
     stylePad(soloBtn_, "Solo Mono Mode", "Toggle Solo Monophonic vs 6-Voice Polyphonic mode (right-click for CC / Lock / Value)", amberOn);
     soloBtn_.onClick = [this]() {
+        if (proc_.midiCc().isLocked("mono_mode"))
+            return;
         if (auto* p = proc_.apvts().getParameter("mono_mode")) {
             p->beginChangeGesture();
             p->setValueNotifyingHost(p->getValue() < 0.5f ? 1.0f : 0.0f);
@@ -421,8 +425,10 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
 
     alphaDial_.onStep = [this](int steps) { proc_.stepUiAlphaDial(steps); };
     alphaDial_.onDoubleClickReset = [this]() {
-        if (const auto* spec = k3_params::findSpecByK3Num(proc_.activeParamCursor()))
-            proc_.midiCc().resetParamToDefault(spec->id);
+        if (const auto* spec = k3_params::findSpecByK3Num(proc_.activeParamCursor())) {
+            if (!proc_.midiCc().isLocked(spec->id))
+                proc_.midiCc().resetParamToDefault(spec->id);
+        }
     };
     alphaDial_.onContextMenu = [this](const juce::MouseEvent&) {
         if (const auto* spec = k3_params::findSpecByK3Num(proc_.activeParamCursor())) {

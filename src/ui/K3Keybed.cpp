@@ -54,7 +54,7 @@ void K3Keybed::WheelControl::mouseDrag(const juce::MouseEvent& e) {
         applyMouseY(e.position.y);
 }
 
-void K3Keybed::WheelControl::mouseUp(const juce::MouseEvent&) {
+void K3Keybed::WheelControl::releaseDrag() {
     if (!dragging_)
         return;
     dragging_ = false;
@@ -64,6 +64,10 @@ void K3Keybed::WheelControl::mouseUp(const juce::MouseEvent&) {
             onValueChanged(0.5f);
         repaint();
     }
+}
+
+void K3Keybed::WheelControl::mouseUp(const juce::MouseEvent&) {
+    releaseDrag();
 }
 
 void K3Keybed::WheelControl::mouseDoubleClick(const juce::MouseEvent& e) {
@@ -328,6 +332,8 @@ void K3Keybed::updateFromSnapshot(const k3_plugin::UiSnapshot& snap) {
 }
 
 void K3Keybed::releaseMouseNotes() {
+    pitchWheel_.releaseDrag();
+    modWheel_.releaseDrag();
     keysCanvas_.releaseActiveMouseNote();
 }
 

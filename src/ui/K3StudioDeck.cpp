@@ -189,6 +189,9 @@ void K3StudioKnob::mouseDown(const juce::MouseEvent& e) {
     if (onSelected)
         onSelected(spec_.k3ParamNum);
 
+    if (proc_.midiCc().isLocked(spec_.id))
+        return;
+
     if (spec_.minVal == 0 && spec_.maxVal == 1) {
         param_->beginChangeGesture();
         param_->setValueNotifyingHost(cachedVal_ == 0 ? 1.0f : 0.0f);
@@ -234,7 +237,7 @@ void K3StudioKnob::mouseUp(const juce::MouseEvent&) {
 }
 
 void K3StudioKnob::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown() || param_ == nullptr)
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || param_ == nullptr || proc_.midiCc().isLocked(spec_.id))
         return;
     proc_.midiCc().resetParamToDefault(spec_.id);
     proc_.pushUndoSnapshot(spec_.id);
@@ -242,7 +245,7 @@ void K3StudioKnob::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void K3StudioKnob::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
-    if (!proc_.extendedSettings().scrollWheelEnabled || param_ == nullptr || std::abs(wheel.deltaY) < 1e-4f)
+    if (!proc_.extendedSettings().scrollWheelEnabled || param_ == nullptr || proc_.midiCc().isLocked(spec_.id) || std::abs(wheel.deltaY) < 1e-4f)
         return;
     if (onSelected)
         onSelected(spec_.k3ParamNum);
@@ -761,6 +764,8 @@ K3AdditiveDeck::~K3AdditiveDeck() {
 }
 
 void K3AdditiveDeck::assignWave32ToOsc(const char* oscParamId) {
+    if (proc_.midiCc().isLocked(oscParamId))
+        return;
     if (auto* p = proc_.apvts().getParameter(oscParamId)) {
         p->beginChangeGesture();
         p->setValueNotifyingHost(std::clamp(p->convertTo0to1(32.0f), 0.0f, 1.0f));
