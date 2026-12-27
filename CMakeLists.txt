@@ -34,7 +34,10 @@ set(OPENAM_K3_JUCE_DIR "" CACHE PATH "Optional local JUCE 8.0.9 source directory
 
 function(openam_k3_apply_flags TARGET_NAME)
     if(MSVC)
-        target_compile_options(${TARGET_NAME} PRIVATE /fp:precise /W3 /wd4244 /wd4267)
+        target_compile_options(${TARGET_NAME} PRIVATE /O2 /fp:precise /W3 /wd4244 /wd4267)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${TARGET_NAME} PRIVATE /clang:-O3)
+        endif()
     else()
         # Use -iquote so root VERSION never shadows libc++ <version> on case-insensitive APFS.
         target_compile_options(${TARGET_NAME} PRIVATE

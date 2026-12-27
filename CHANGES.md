@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.3
+
+- **Real-Time DAW Performance**:
+  - Switched Windows builds to `ClangCL` (`/O2 /clang:-O3`), added `8051` direct XRAM fast-memory pointers across all 4 stacked hardware boards, and added bounded audio-thread spin-retry without falling back to the standalone engine on brief lock contention.
+
 ## v1.0.2
 
 - **Bottom Version Footer Bar**:

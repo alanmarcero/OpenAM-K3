@@ -24,6 +24,7 @@ K3Board::K3Board() {
         }
     };
     cpu_.setBus(std::move(bus));
+    cpu_.setFastXram(sram_.data(), 0x8000u, static_cast<uint16_t>(sram_.size()));
     setSampleRate(48000.0);
     setVintageDrift(0.25f);
 }

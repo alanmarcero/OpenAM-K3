@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace k3_plugin {
 
@@ -132,6 +135,7 @@ void OpenAMK3Processor::initAfterConstruction() {
     patchManager_.setCartridgeSlots({{"cart_a", "K3 Memory Cartridge (50 Tones)", {}}});
 
     settings_.loadDefaults(kPluginFolderName, settingsFile());
+    rtDeferredMidi_.ensureSize(8192);
     clearActiveNoteMapRt();
     clearHwRoutingRt(true);
     rebuildCustomTuningTable();
@@ -519,6 +523,8 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
 
 void OpenAMK3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     sampleRate_ = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
+    rtDeferredMidi_.ensureSize(8192);
+    rtDeferredMidi_.clear();
     clearActiveNoteMapRt();
     clearHwRoutingRt(true);
     rtHeldLo_ = 0u;
@@ -555,6 +561,7 @@ bool OpenAMK3Processor::isBusesLayoutSupported(const BusesLayout& layouts) const
 void OpenAMK3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     juce::ignoreUnused(midiMessages);
     buffer.clear();
+    rtDeferredMidi_.clear();
     UiCmd dropped;
     while (uiQueue_.pop(dropped)) {}
     if (!bypassReleased_) {
@@ -584,8 +591,33 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
 
     const auto rts = rtSettingsBuf_.read();
     const bool wantRom = romLoaded_.load(std::memory_order_acquire);
-    std::unique_lock<std::mutex> boardLock(boardMutex_, std::try_to_lock);
-    const bool romReady = wantRom && boardLock.owns_lock() && boards_[0] != nullptr && boards_[0]->hasRom();
+    std::unique_lock<std::mutex> boardLock(boardMutex_, std::defer_lock);
+    if (wantRom && !boardLock.try_lock()) {
+        int retry = 0;
+        while (retry < 8) {
+            int spin = 0;
+            while (spin < 64) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+                _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                __asm__ __volatile__("yield" ::: "memory");
+#endif
+                ++spin;
+            }
+            if (boardLock.try_lock())
+                break;
+            ++retry;
+        }
+        // Defer MIDI and output silence on lock miss so ROM mode never falls back to standalone DSP for one block.
+        if (!boardLock.owns_lock()) {
+            buffer.clear();
+            if (rtDeferredMidi_.getNumEvents() < 1024)
+                rtDeferredMidi_.addEvents(midiMessages, 0, -1, 0);
+            midiMessages.clear();
+            return;
+        }
+    }
+    const bool romReady = wantRom && boards_[0] != nullptr && boards_[0]->hasRom();
 
     const double tuneRatio = (rts.masterTuneA4Hz / 440.0) * std::pow(2.0, rts.masterTuneCents / 1200.0);
     const bool authDac = (authenticDacRaw_ == nullptr)
@@ -626,6 +658,10 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
 
     // SUITE-007: Always drain UI commands and MIDI even on zero-sample blocks!
     drainUiCommandsRt(romReady, maxPoly);
+    if (!rtDeferredMidi_.isEmpty()) {
+        processIncomingMidiRt(rtDeferredMidi_, romReady, rts, maxPoly);
+        rtDeferredMidi_.clear();
+    }
     processIncomingMidiRt(midiMessages, romReady, rts, maxPoly);
     midiMessages.clear();
 
