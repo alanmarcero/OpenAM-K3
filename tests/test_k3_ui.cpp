@@ -542,6 +542,32 @@ int main() {
             K3_CHECK(audioFinite.load());
         }
 
+        // 13. 24-Voice polyphony check in Standalone processor mode
+        {
+            auto s = proc.extendedSettings();
+            s.rt.scaleLockType = static_cast<int>(suite::ScaleLockType::Off);
+            s.rt.polyphonyLimit = 24;
+            proc.applyExtendedSettings(s);
+            proc.loadInitPatch();
+
+            juce::AudioBuffer<float> p24Buf(2, 4096);
+            juce::MidiBuffer p24Clear;
+            p24Clear.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+            proc.processBlock(p24Buf, p24Clear);
+
+            juce::MidiBuffer p24On;
+            for (int i = 0; i < 24; ++i)
+                p24On.addEvent(juce::MidiMessage::noteOn(1, 48 + i, uint8_t(100)), 0);
+            proc.processBlock(p24Buf, p24On);
+            K3_CHECK(proc.readUiSnapshot().activeVoices == 24);
+            K3_CHECK(p24Buf.getRMSLevel(0, 0, 4096) > 0.005f);
+
+            juce::MidiBuffer p24Off;
+            p24Off.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+            proc.processBlock(p24Buf, p24Off);
+            K3_CHECK(proc.readUiSnapshot().activeVoices == 0);
+        }
+
         const auto romZip = k3_test::findK3RomZipPath();
         if (!romZip.empty()) {
             juce::String msg;
@@ -555,6 +581,19 @@ int main() {
             proc.processBlock(hwBuf, midi);
             K3_CHECK(hwBuf.getRMSLevel(0, 0, 2048) > 0.002f);
 
+            juce::MidiBuffer cc120First;
+            cc120First.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+            proc.processBlock(hwBuf, cc120First);
+
+            // Verify 24-voice polyphony across all 4 stacked 6-voice K3Boards in HW ROM mode
+            juce::AudioBuffer<float> hw24Buf(2, 8192);
+            juce::MidiBuffer hw24On;
+            for (int i = 0; i < 24; ++i)
+                hw24On.addEvent(juce::MidiMessage::noteOn(1, 48 + i, uint8_t(104)), 0);
+            proc.processBlock(hw24Buf, hw24On);
+            K3_CHECK(hw24Buf.getRMSLevel(0, 0, 8192) > 0.005f);
+            K3_CHECK(proc.readUiSnapshot().activeVoices == 24);
+
             juce::MidiBuffer cc120;
             cc120.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
             proc.processBlock(hwBuf, cc120);
@@ -562,6 +601,7 @@ int main() {
             juce::MidiBuffer empty;
             proc.processBlock(hwBuf, empty);
             K3_CHECK(hwBuf.getRMSLevel(0, 0, 2048) < 0.002f);
+            K3_CHECK(proc.readUiSnapshot().activeVoices == 0);
         }
     }
 

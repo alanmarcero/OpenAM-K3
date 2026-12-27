@@ -94,6 +94,10 @@ public:
     std::array<uint8_t, 8> ledShadowBytes() const noexcept; // 0x8951..0x8958
     std::array<float, kNumVoices> voiceLevels() const noexcept { return voiceLevels_; }
     int activeVoiceCount() const noexcept;
+    bool isSoloMonoMode() const noexcept { return (sram_[0x0907u] & 0x80u) != 0u; }
+    bool hasPendingControlWork() const noexcept {
+        return romLoaded_ && (cpu_.rxFifoCount() > 0 || dirtyParamMask_ != 0ULL || dirtyPortaSwitch_ || dirtyMonoSwitch_);
+    }
 
     static constexpr size_t kNvramBackupSize = 4096u;
     std::array<uint8_t, kNvramBackupSize> backupSram() const noexcept { return sram_; }

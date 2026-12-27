@@ -80,6 +80,9 @@ struct UiSnapshot {
 class OpenAMK3Processor final : public juce::AudioProcessor,
                                 private juce::AudioProcessorValueTreeState::Listener {
 public:
+    static constexpr int kNumHwBoards = 4;
+    static constexpr int kMaxTotalVoices = kNumHwBoards * k3::K3Board::kNumVoices;
+
     static ProcessorOptions& globalDefaultOptions() noexcept;
 
     OpenAMK3Processor();
@@ -264,8 +267,12 @@ private:
     bool commitRomSet(const k3::K3RomSet& set, const juce::String& sourcePath, juce::String& outMsg);
 
     void parameterChanged(const juce::String& paramID, float newValue) override;
-    void drainUiCommandsRt(bool romReady) noexcept;
-    void processIncomingMidiRt(const juce::MidiBuffer& midi, bool romReady, const suite::RtSettings& rts) noexcept;
+    void drainUiCommandsRt(bool romReady, int maxPoly) noexcept;
+    void processIncomingMidiRt(const juce::MidiBuffer& midi, bool romReady, const suite::RtSettings& rts, int maxPoly) noexcept;
+    void sendHwNoteOnRt(int chSlot, uint8_t chBits, int note, int vel, int maxPoly) noexcept;
+    void sendHwNoteOffRt(int chSlot, uint8_t chBits, int note) noexcept;
+    void sendHwCtrlToAwakeRt(uint8_t status, uint8_t data1, uint8_t data2) noexcept;
+    void clearHwRoutingRt(bool clearTails) noexcept;
     void updateHeldMaskRt(int note, bool down) noexcept;
     void publishSnapshotRt(bool romReady) noexcept;
     void formatLedDisplays(UiSnapshot& snap, const k3::K3Patch& p, int slot0to49, int paramNum) const noexcept;
@@ -291,7 +298,7 @@ private:
     std::unique_ptr<suite::LastSessionState> lastSession_;
 
     mutable std::mutex boardMutex_;
-    std::unique_ptr<k3::K3Board> board_;
+    std::array<std::unique_ptr<k3::K3Board>, kNumHwBoards> boards_;
     k3::K3StandaloneEngine standalone_;
     suite::AnalogUnisonEnsemble analogUnison_;
     suite::AnalogUnisonParamRefs unisonRefs_;
@@ -341,11 +348,29 @@ private:
     juce::String romShaStr_{"-"};
     juce::String romWarningStr_;
 
+    struct HwBoardCtrlState {
+        int pitchBend14 = 8192;
+        int modWheel7 = 0;
+        int chanPressure7 = 0;
+        int volumeCc7 = 127;
+        bool sustainDown = false;
+    };
+
     // Audio-thread state
     double sampleRate_ = 48000.0;
     uint64_t rtHeldLo_ = 0u;
     uint64_t rtHeldHi_ = 0u;
     std::array<std::array<int8_t, 128>, 16> rtActiveNoteMap_{};
+    std::array<std::array<int8_t, 128>, 17> rtHwNoteBoard_{};
+    std::array<int, kNumHwBoards> rtHwBoardHeld_{};
+    std::array<uint64_t, kNumHwBoards> rtHwBoardSusLo_{};
+    std::array<uint64_t, kNumHwBoards> rtHwBoardSusHi_{};
+    std::array<int, kNumHwBoards> rtHwBoardTailSamples_{};
+    std::array<HwBoardCtrlState, kNumHwBoards> rtHwBoardCtrl_{};
+    int rtHwNextBoardCursor_ = 0;
+    int rtChanPressure7_ = 0;
+    int rtVolumeCc7_ = 127;
+    bool rtHwSustainDown_ = false;
     std::array<double, 128> rtMtsHz_{};
     int rtPitchBend14_ = 8192;
     int rtModWheel7_ = 0;

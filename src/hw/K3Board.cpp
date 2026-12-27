@@ -263,14 +263,23 @@ void K3Board::panic() {
             static_cast<uint8_t>(0xB0u | ch), 123u, 0u
         };
         sendMidiBytes(msg, 6u);
-        // Immediately zero the 8031's 6-voice VCA & VCF envelope accumulators and stage flags (0x883C..0x8859)
-        // for instant CC 120 All Sound Off cut without waiting for release tails.
-        for (uint16_t a = 0x083Cu; a < 0x085Au; ++a)
-            sram_[a] = 0u;
-        for (int v = 0; v < kNumVoices; ++v) {
-            sram_[0x0933u + static_cast<size_t>(v * 2)] = 0u;
-            sram_[0x0934u + static_cast<size_t>(v * 2)] = 0u;
-        }
+        // Drain CC 64=0 and CC 123=0 through the 8031 first so no key stays held, then zero
+        // envelopes/DACs, run one full 3 ms scan to flush any in-flight register writeback, and re-zero.
+        auto clearEnvelopeSram = [this]() noexcept {
+            for (uint16_t a = 0x083Cu; a < 0x085Au; ++a)
+                sram_[a] = 0u;
+            for (int v = 0; v < kNumVoices; ++v) {
+                sram_[0x0933u + static_cast<size_t>(v * 2)] = 0u;
+                sram_[0x0934u + static_cast<size_t>(v * 2)] = 0u;
+            }
+        };
+        int ran = 0;
+        while (cpu_.rxFifoCount() > 0 && ran < 40000)
+            ran += cpu_.runCycles(2000);
+        cpu_.runCycles(5000);
+        clearEnvelopeSram();
+        cpu_.runCycles(4000);
+        clearEnvelopeSram();
     }
     for (auto& va : voices_) {
         va.vcf.reset();

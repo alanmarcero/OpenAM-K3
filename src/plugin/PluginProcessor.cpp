@@ -5,6 +5,8 @@
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <algorithm>
+#include <bit>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -99,9 +101,10 @@ OpenAMK3Processor::OpenAMK3Processor(const ProcessorOptions& opts)
       opts_(opts),
       apvts_(*this, nullptr, "OpenAMK3Params", k3_params::createParameterLayout()),
       midiCc_(apvts_),
-      patchManager_(kPluginFolderName),
-      board_(std::make_unique<k3::K3Board>())
+      patchManager_(kPluginFolderName)
 {
+    for (auto& b : boards_)
+        b = std::make_unique<k3::K3Board>();
     initAfterConstruction();
 }
 
@@ -130,13 +133,15 @@ void OpenAMK3Processor::initAfterConstruction() {
 
     settings_.loadDefaults(kPluginFolderName, settingsFile());
     clearActiveNoteMapRt();
+    clearHwRoutingRt(true);
     rebuildCustomTuningTable();
 
     standalone_.prepare(sampleRate_);
     analogUnison_.prepare(sampleRate_);
     postFx_.prepare(sampleRate_);
     limiter_.prepare(sampleRate_);
-    board_->setSampleRate(sampleRate_);
+    for (auto& b : boards_)
+        b->setSampleRate(sampleRate_);
 
     loadBundledBanks();
     scanDiskUserBanks();
@@ -471,17 +476,26 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
 
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        board_->setSampleRate(sampleRate_);
-        if (!board_->loadRomSet(set)) {
-            outMsg = "Failed to initialize 8031 K3 motherboard.";
-            return false;
+        const bool authDac = (authenticDacRaw_ == nullptr || authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
+        for (int bi = 0; bi < kNumHwBoards; ++bi) {
+            auto& b = boards_[static_cast<size_t>(bi)];
+            b->setSampleRate(sampleRate_);
+            if (!b->loadRomSet(set)) {
+                outMsg = "Failed to initialize 8031 K3 motherboard.";
+                return false;
+            }
+            b->setAuthenticDac(authDac);
+            b->setVintageDrift(settings_.rt.vintageDrift);
+            b->loadCartridgeBank(cartBankTones, hasCartHarmonics ? &cartHarmonics : nullptr);
+            b->seedInternalBank(activeBankTones, &activeHarmonics, curSlot);
+            b->applyPatchImmediate(curPatch, curSlot);
         }
-        board_->setAuthenticDac(authenticDacRaw_ == nullptr || authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
-        board_->setVintageDrift(settings_.rt.vintageDrift);
-        board_->loadCartridgeBank(cartBankTones, hasCartHarmonics ? &cartHarmonics : nullptr);
-        board_->seedInternalBank(activeBankTones, &activeHarmonics, curSlot);
-        board_->applyPatchImmediate(curPatch, curSlot);
-        rtLastFwTone_ = board_->currentFirmwareToneNumber();
+        rtHwBoardCtrl_.fill(HwBoardCtrlState{});
+        clearHwRoutingRt(true);
+        const int syncSamples = static_cast<int>(0.05 * sampleRate_);
+        for (int bi = 1; bi < kNumHwBoards; ++bi)
+            rtHwBoardTailSamples_[static_cast<size_t>(bi)] = syncSamples;
+        rtLastFwTone_ = boards_[0]->currentFirmwareToneNumber();
     }
 
     {
@@ -506,6 +520,7 @@ bool OpenAMK3Processor::commitRomSet(const k3::K3RomSet& set, const juce::String
 void OpenAMK3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     sampleRate_ = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
     clearActiveNoteMapRt();
+    clearHwRoutingRt(true);
     rtHeldLo_ = 0u;
     rtHeldHi_ = 0u;
     rtScopeDecim_ = 0;
@@ -519,8 +534,10 @@ void OpenAMK3Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/
 
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_)
-            board_->setSampleRate(sampleRate_);
+        for (auto& b : boards_) {
+            if (b)
+                b->setSampleRate(sampleRate_);
+        }
     }
     pushRtSettings();
     updateReportedLatency();
@@ -548,12 +565,15 @@ void OpenAMK3Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, j
         limiter_.reset();
         {
             std::unique_lock<std::mutex> lock(boardMutex_, std::try_to_lock);
-            if (lock.owns_lock() && board_ && board_->hasRom())
-                board_->panic();
+            if (lock.owns_lock() && boards_[0] && boards_[0]->hasRom()) {
+                for (auto& b : boards_)
+                    b->panic();
+            }
         }
         rtHeldLo_ = 0u;
         rtHeldHi_ = 0u;
         clearActiveNoteMapRt();
+        clearHwRoutingRt(true);
         publishSnapshotRt(false);
     }
 }
@@ -565,12 +585,15 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const auto rts = rtSettingsBuf_.read();
     const bool wantRom = romLoaded_.load(std::memory_order_acquire);
     std::unique_lock<std::mutex> boardLock(boardMutex_, std::try_to_lock);
-    const bool romReady = wantRom && boardLock.owns_lock() && board_ != nullptr && board_->hasRom();
+    const bool romReady = wantRom && boardLock.owns_lock() && boards_[0] != nullptr && boards_[0]->hasRom();
 
     const double tuneRatio = (rts.masterTuneA4Hz / 440.0) * std::pow(2.0, rts.masterTuneCents / 1200.0);
     const bool authDac = (authenticDacRaw_ == nullptr)
         ? rts.authenticDac
         : (authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
+    const int maxPoly = (rts.polyphonyLimit > 0)
+        ? std::clamp(rts.polyphonyLimit, 1, kMaxTotalVoices)
+        : kMaxTotalVoices;
 
     if (mtsClient_.hasMaster()) {
         for (int n = 0; n < 128; ++n) {
@@ -591,17 +614,19 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     standalone_.setAuthenticDac(authDac);
     standalone_.setVintageDrift(rts.vintageDrift);
     standalone_.setVoiceSpread(rts.voiceSpread);
-    standalone_.setMaxPolyphony(rts.polyphonyLimit > 0 ? rts.polyphonyLimit : 6);
+    standalone_.setMaxPolyphony(maxPoly);
 
     if (romReady) {
-        board_->setMasterTuneRatio(tuneRatio);
-        board_->setAuthenticDac(authDac);
-        board_->setVintageDrift(rts.vintageDrift);
+        for (auto& b : boards_) {
+            b->setMasterTuneRatio(tuneRatio);
+            b->setAuthenticDac(authDac);
+            b->setVintageDrift(rts.vintageDrift);
+        }
     }
 
     // SUITE-007: Always drain UI commands and MIDI even on zero-sample blocks!
-    drainUiCommandsRt(romReady);
-    processIncomingMidiRt(midiMessages, romReady, rts);
+    drainUiCommandsRt(romReady, maxPoly);
+    processIncomingMidiRt(midiMessages, romReady, rts, maxPoly);
     midiMessages.clear();
 
     const auto curCcRev = midiCc_.revision();
@@ -613,8 +638,10 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
                                              specs_[i].minVal, specs_[i].maxVal);
             if (k3::getNativeParamValue(sp, specs_[i].k3ParamNum) != mappedVal) {
                 k3::setNativeParamValue(sp, specs_[i].k3ParamNum, mappedVal);
-                if (romReady)
-                    board_->queueHostParamChange(specs_[i].k3ParamNum, mappedVal);
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->queueHostParamChange(specs_[i].k3ParamNum, mappedVal);
+                }
             }
         }
         standalone_.setPatch(sp);
@@ -634,28 +661,79 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     float* outR = (numChannels > 1) ? buffer.getWritePointer(1) : outL;
 
     if (romReady) {
+        std::array<bool, kNumHwBoards> runBoard{true, false, false, false};
+        for (int b = 1; b < kNumHwBoards; ++b) {
+            const size_t bi = static_cast<size_t>(b);
+            const bool hasHeld = (rtHwBoardHeld_[bi] > 0)
+                              || (rtHwBoardSusLo_[bi] != 0u)
+                              || (rtHwBoardSusHi_[bi] != 0u);
+            const bool hasVoices = (boards_[bi]->activeVoiceCount() > 0);
+            const bool hasPending = boards_[bi]->hasPendingControlWork();
+            if (hasHeld || hasVoices || hasPending) {
+                const int hold = (hasHeld || hasVoices)
+                    ? static_cast<int>(0.25 * sampleRate_)
+                    : static_cast<int>(0.05 * sampleRate_);
+                rtHwBoardTailSamples_[bi] = std::max(rtHwBoardTailSamples_[bi], hold);
+            }
+            if (rtHwBoardTailSamples_[bi] > 0) {
+                runBoard[bi] = true;
+                rtHwBoardTailSamples_[bi] = std::max(0, rtHwBoardTailSamples_[bi] - numSamples);
+            }
+        }
+
         if (numChannels > 1) {
-            board_->renderAudio(outL, outR, numSamples);
+            boards_[0]->renderAudio(outL, outR, numSamples);
+            std::array<float, 256> secL{}, secR{};
+            for (int b = 1; b < kNumHwBoards; ++b) {
+                const size_t bi = static_cast<size_t>(b);
+                if (!runBoard[bi])
+                    continue;
+                int done = 0;
+                while (done < numSamples) {
+                    const int chunk = std::min(256, numSamples - done);
+                    boards_[bi]->renderAudio(secL.data(), secR.data(), chunk);
+                    for (int i = 0; i < chunk; ++i) {
+                        outL[done + i] += secL[static_cast<size_t>(i)];
+                        outR[done + i] += secR[static_cast<size_t>(i)];
+                    }
+                    done += chunk;
+                }
+                boards_[bi]->popMidiTx(nullptr, 512u);
+            }
         } else {
             // Stack-chunked mono folddown (zero heap allocation)
             int done = 0;
-            std::array<float, 256> tmpL{}, tmpR{};
+            std::array<float, 256> tmpL{}, tmpR{}, secL{}, secR{};
             while (done < numSamples) {
                 const int chunk = std::min(256, numSamples - done);
-                board_->renderAudio(tmpL.data(), tmpR.data(), chunk);
+                boards_[0]->renderAudio(tmpL.data(), tmpR.data(), chunk);
+                for (int b = 1; b < kNumHwBoards; ++b) {
+                    const size_t bi = static_cast<size_t>(b);
+                    if (!runBoard[bi])
+                        continue;
+                    boards_[bi]->renderAudio(secL.data(), secR.data(), chunk);
+                    for (int i = 0; i < chunk; ++i) {
+                        tmpL[static_cast<size_t>(i)] += secL[static_cast<size_t>(i)];
+                        tmpR[static_cast<size_t>(i)] += secR[static_cast<size_t>(i)];
+                    }
+                }
                 for (int i = 0; i < chunk; ++i)
                     outL[done + i] = 0.5f * (tmpL[static_cast<size_t>(i)] + tmpR[static_cast<size_t>(i)]);
                 done += chunk;
             }
+            for (int b = 1; b < kNumHwBoards; ++b) {
+                if (runBoard[static_cast<size_t>(b)])
+                    boards_[static_cast<size_t>(b)]->popMidiTx(nullptr, 512u);
+            }
         }
 
-        // Drain 8031 UART TX MIDI Out
+        // Drain primary Board 0 8031 UART TX MIDI Out
         std::array<uint8_t, 512> txBytes{};
-        const size_t nTx = board_->popMidiTx(txBytes.data(), txBytes.size());
+        const size_t nTx = boards_[0]->popMidiTx(txBytes.data(), txBytes.size());
         if (nTx > 0u && rts.midiOutEnabled)
             midiOutFramer_.pushBytesToMidiBuffer(txBytes.data(), nTx, 0, midiMessages);
 
-        const int fwTone = board_->currentFirmwareToneNumber();
+        const int fwTone = boards_[0]->currentFirmwareToneNumber();
         if (fwTone != rtLastFwTone_ && fwTone >= 1 && fwTone <= 50) {
             rtLastFwTone_ = fwTone;
             pendingMidiBankMsb_.store(-1, std::memory_order_relaxed);
@@ -733,17 +811,171 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     publishSnapshotRt(romReady);
 }
 
-void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
+void OpenAMK3Processor::clearHwRoutingRt(bool clearTails) noexcept {
+    for (auto& chMap : rtHwNoteBoard_)
+        chMap.fill(-1);
+    rtHwBoardHeld_.fill(0);
+    rtHwBoardSusLo_.fill(0u);
+    rtHwBoardSusHi_.fill(0u);
+    rtHwNextBoardCursor_ = 0;
+    rtHwSustainDown_ = false;
+    for (auto& ctrl : rtHwBoardCtrl_)
+        ctrl.sustainDown = false;
+    if (clearTails)
+        rtHwBoardTailSamples_.fill(0);
+}
+
+void OpenAMK3Processor::sendHwCtrlToAwakeRt(uint8_t status, uint8_t data1, uint8_t data2) noexcept {
+    const uint8_t hi = status & 0xF0u;
+    for (int b = 0; b < kNumHwBoards; ++b) {
+        const size_t bi = static_cast<size_t>(b);
+        const bool awake = (b == 0)
+                        || (rtHwBoardTailSamples_[bi] > 0)
+                        || (rtHwBoardHeld_[bi] > 0)
+                        || (rtHwBoardSusLo_[bi] != 0u)
+                        || (rtHwBoardSusHi_[bi] != 0u)
+                        || (boards_[bi]->activeVoiceCount() > 0);
+        if (!awake)
+            continue;
+        boards_[bi]->sendMidiShort(status, data1, data2);
+        auto& ctrl = rtHwBoardCtrl_[bi];
+        if (hi == 0xE0u)
+            ctrl.pitchBend14 = int(data1 & 0x7Fu) | (int(data2 & 0x7Fu) << 7);
+        else if (hi == 0xD0u)
+            ctrl.chanPressure7 = int(data1 & 0x7Fu);
+        else if (hi == 0xB0u && data1 == 1u)
+            ctrl.modWheel7 = int(data2 & 0x7Fu);
+        else if (hi == 0xB0u && data1 == 7u)
+            ctrl.volumeCc7 = int(data2 & 0x7Fu);
+        else if (hi == 0xB0u && data1 == 64u)
+            ctrl.sustainDown = (data2 >= 64u);
+    }
+}
+
+void OpenAMK3Processor::sendHwNoteOnRt(int chSlot, uint8_t chBits, int note, int vel, int maxPoly) noexcept {
+    const size_t c = static_cast<size_t>(std::clamp(chSlot, 0, 16));
+    const size_t n = static_cast<size_t>(std::clamp(note, 0, 127));
+
+    const int prevBoard = rtHwNoteBoard_[c][n];
+    if (prevBoard >= 0 && prevBoard < kNumHwBoards) {
+        const size_t pbi = static_cast<size_t>(prevBoard);
+        boards_[pbi]->sendMidiShort(static_cast<uint8_t>(0x80u | chBits), static_cast<uint8_t>(n), 0u);
+        rtHwBoardHeld_[pbi] = std::max(0, rtHwBoardHeld_[pbi] - 1);
+        rtHwNoteBoard_[c][n] = -1;
+    }
+
+    const bool mono = standalone_.patch().monoMode || boards_[0]->isSoloMonoMode();
+    int chosen = 0;
+    if (!mono) {
+        const int maxBoards = std::clamp(
+            (maxPoly + k3::K3Board::kNumVoices - 1) / k3::K3Board::kNumVoices,
+            1, kNumHwBoards);
+        auto boardLoad = [this](int b) noexcept -> int {
+            const size_t idx = static_cast<size_t>(b);
+            const int sus = std::popcount(rtHwBoardSusLo_[idx]) + std::popcount(rtHwBoardSusHi_[idx]);
+            return std::max(rtHwBoardHeld_[idx] + sus, boards_[idx]->activeVoiceCount());
+        };
+
+        // Keep single-board CPU for <= 6 voices; spill to least-busy secondary board above 6.
+        if (boardLoad(0) >= k3::K3Board::kNumVoices) {
+            int freeBoard = -1;
+            int bestFreeLoad = k3::K3Board::kNumVoices;
+            for (int b = 1; b < maxBoards; ++b) {
+                const int ld = boardLoad(b);
+                if (ld < k3::K3Board::kNumVoices && ld < bestFreeLoad) {
+                    bestFreeLoad = ld;
+                    freeBoard = b;
+                }
+            }
+            if (freeBoard >= 0) {
+                chosen = freeBoard;
+            } else {
+                int bestLoad = INT_MAX;
+                for (int step = 0; step < maxBoards; ++step) {
+                    const int b = (rtHwNextBoardCursor_ + step) % maxBoards;
+                    const int ld = boardLoad(b);
+                    if (ld < bestLoad) {
+                        bestLoad = ld;
+                        chosen = b;
+                    }
+                }
+                rtHwNextBoardCursor_ = (chosen + 1) % maxBoards;
+            }
+        }
+    }
+
+    const size_t bi = static_cast<size_t>(chosen);
+    if (chosen > 0) {
+        auto& ctrl = rtHwBoardCtrl_[bi];
+        if (ctrl.pitchBend14 != rtPitchBend14_) {
+            ctrl.pitchBend14 = rtPitchBend14_;
+            boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xE0u | chBits),
+                                       static_cast<uint8_t>(rtPitchBend14_ & 0x7F),
+                                       static_cast<uint8_t>((rtPitchBend14_ >> 7) & 0x7F));
+        }
+        if (ctrl.modWheel7 != rtModWheel7_) {
+            ctrl.modWheel7 = rtModWheel7_;
+            boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xB0u | chBits),
+                                       1u, static_cast<uint8_t>(rtModWheel7_));
+        }
+        if (ctrl.chanPressure7 != rtChanPressure7_) {
+            ctrl.chanPressure7 = rtChanPressure7_;
+            boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xD0u | chBits),
+                                       static_cast<uint8_t>(rtChanPressure7_), 0u);
+        }
+        if (ctrl.volumeCc7 != rtVolumeCc7_) {
+            ctrl.volumeCc7 = rtVolumeCc7_;
+            boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xB0u | chBits),
+                                       7u, static_cast<uint8_t>(rtVolumeCc7_));
+        }
+        if (ctrl.sustainDown != rtHwSustainDown_) {
+            ctrl.sustainDown = rtHwSustainDown_;
+            boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xB0u | chBits),
+                                       64u, rtHwSustainDown_ ? 127u : 0u);
+        }
+        rtHwBoardTailSamples_[bi] = std::max(rtHwBoardTailSamples_[bi], static_cast<int>(0.25 * sampleRate_));
+    }
+
+    if (n < 64u) rtHwBoardSusLo_[bi] &= ~(1ULL << n);
+    else         rtHwBoardSusHi_[bi] &= ~(1ULL << (n - 64u));
+
+    rtHwNoteBoard_[c][n] = static_cast<int8_t>(chosen);
+    ++rtHwBoardHeld_[bi];
+    boards_[bi]->sendMidiShort(static_cast<uint8_t>(0x90u | chBits),
+                               static_cast<uint8_t>(n),
+                               static_cast<uint8_t>(std::clamp(vel, 1, 127)));
+}
+
+void OpenAMK3Processor::sendHwNoteOffRt(int chSlot, uint8_t chBits, int note) noexcept {
+    const size_t c = static_cast<size_t>(std::clamp(chSlot, 0, 16));
+    const size_t n = static_cast<size_t>(std::clamp(note, 0, 127));
+    const int owner = rtHwNoteBoard_[c][n];
+    rtHwNoteBoard_[c][n] = -1;
+    if (owner < 0 || owner >= kNumHwBoards)
+        return;
+
+    const size_t bi = static_cast<size_t>(owner);
+    rtHwBoardHeld_[bi] = std::max(0, rtHwBoardHeld_[bi] - 1);
+    if (rtHwSustainDown_) {
+        if (n < 64u) rtHwBoardSusLo_[bi] |= (1ULL << n);
+        else         rtHwBoardSusHi_[bi] |= (1ULL << (n - 64u));
+    }
+    if (owner > 0)
+        rtHwBoardTailSamples_[bi] = std::max(rtHwBoardTailSamples_[bi], static_cast<int>(0.25 * sampleRate_));
+    boards_[bi]->sendMidiShort(static_cast<uint8_t>(0x80u | chBits), static_cast<uint8_t>(n), 0u);
+}
+
+void OpenAMK3Processor::drainUiCommandsRt(bool romReady, int maxPoly) noexcept {
     UiCmd cmd;
     while (uiQueue_.pop(cmd)) {
         switch (cmd.type) {
             case UiCmd::Type::Switch:
                 if (romReady)
-                    board_->setPanelSwitch(cmd.a, cmd.b != 0u);
+                    boards_[0]->setPanelSwitch(cmd.a, cmd.b != 0u);
                 break;
             case UiCmd::Type::AlphaDial:
                 if (romReady)
-                    board_->stepAlphaDial(static_cast<int>(cmd.v16));
+                    boards_[0]->stepAlphaDial(static_cast<int>(cmd.v16));
                 break;
             case UiCmd::Type::NoteOn: {
                 const int note = std::clamp<int>(cmd.a, 0, 127);
@@ -751,7 +983,7 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
                 updateHeldMaskRt(note, true);
                 standalone_.noteOn(note, vel);
                 if (romReady)
-                    board_->sendMidiShort(0x90u, static_cast<uint8_t>(note), static_cast<uint8_t>(vel));
+                    sendHwNoteOnRt(16, 0u, note, vel, maxPoly);
                 rtMidiActivityHold_ = 8;
                 break;
             }
@@ -760,22 +992,27 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
                 updateHeldMaskRt(note, false);
                 standalone_.noteOff(note);
                 if (romReady)
-                    board_->sendMidiShort(0x80u, static_cast<uint8_t>(note), 0u);
+                    sendHwNoteOffRt(16, 0u, note);
                 break;
             }
             case UiCmd::Type::PolyAt: {
                 const int note = std::clamp<int>(cmd.a, 0, 127);
                 const int press = std::clamp<int>(cmd.b, 0, 127);
                 standalone_.setPolyPressure7(note, press);
-                if (romReady)
-                    board_->sendMidiShort(0xD0u, static_cast<uint8_t>(press), 0u);
+                if (romReady) {
+                    const int owner = rtHwNoteBoard_[16u][static_cast<size_t>(note)];
+                    const size_t bi = (owner >= 0 && owner < kNumHwBoards) ? static_cast<size_t>(owner) : 0u;
+                    boards_[bi]->sendMidiShort(0xD0u, static_cast<uint8_t>(press), 0u);
+                    rtHwBoardCtrl_[bi].chanPressure7 = press;
+                }
                 break;
             }
             case UiCmd::Type::ChanAt: {
                 const int press = std::clamp<int>(cmd.a, 0, 127);
+                rtChanPressure7_ = press;
                 standalone_.setChannelPressure7(press);
                 if (romReady)
-                    board_->sendMidiShort(0xD0u, static_cast<uint8_t>(press), 0u);
+                    sendHwCtrlToAwakeRt(0xD0u, static_cast<uint8_t>(press), 0u);
                 break;
             }
             case UiCmd::Type::PitchBend: {
@@ -783,7 +1020,7 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
                 rtPitchBend14_ = pb;
                 standalone_.setPitchBend14(pb);
                 if (romReady)
-                    board_->sendMidiShort(0xE0u, static_cast<uint8_t>(pb & 0x7F), static_cast<uint8_t>((pb >> 7) & 0x7F));
+                    sendHwCtrlToAwakeRt(0xE0u, static_cast<uint8_t>(pb & 0x7F), static_cast<uint8_t>((pb >> 7) & 0x7F));
                 break;
             }
             case UiCmd::Type::ModWheel: {
@@ -791,38 +1028,51 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
                 rtModWheel7_ = mw;
                 standalone_.setModWheel7(mw);
                 if (romReady)
-                    board_->sendMidiShort(0xB0u, 1u, static_cast<uint8_t>(mw));
+                    sendHwCtrlToAwakeRt(0xB0u, 1u, static_cast<uint8_t>(mw));
                 break;
             }
             case UiCmd::Type::Sustain: {
                 const bool down = (cmd.a != 0u);
+                rtHwSustainDown_ = down;
                 standalone_.setSustainPedal(down);
-                if (romReady)
-                    board_->sendMidiShort(0xB0u, 64u, down ? 127u : 0u);
+                if (romReady) {
+                    sendHwCtrlToAwakeRt(0xB0u, 64u, down ? 127u : 0u);
+                    if (!down) {
+                        rtHwBoardSusLo_.fill(0u);
+                        rtHwBoardSusHi_.fill(0u);
+                    }
+                }
                 break;
             }
             case UiCmd::Type::Panic: {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
                 clearActiveNoteMapRt();
+                clearHwRoutingRt(true);
                 standalone_.allSoundOff();
-                if (romReady)
-                    board_->panic();
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->panic();
+                }
                 break;
             }
             case UiCmd::Type::ApplyPatch: {
                 const auto p = k3::unpackTone(cmd.raw);
                 standalone_.setPatch(p);
-                if (romReady)
-                    board_->applyPatchImmediate(p, static_cast<int>(cmd.v16));
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->applyPatchImmediate(p, static_cast<int>(cmd.v16));
+                }
                 break;
             }
             case UiCmd::Type::SetParam: {
                 auto p = standalone_.patch();
                 k3::setNativeParamValue(p, static_cast<int>(cmd.a), static_cast<int>(cmd.v16));
                 standalone_.setPatch(p);
-                if (romReady)
-                    board_->queueHostParamChange(static_cast<int>(cmd.a), static_cast<int>(cmd.v16));
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->queueHostParamChange(static_cast<int>(cmd.a), static_cast<int>(cmd.v16));
+                }
                 break;
             }
         }
@@ -831,7 +1081,8 @@ void OpenAMK3Processor::drainUiCommandsRt(bool romReady) noexcept {
 
 void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                                               bool romReady,
-                                              const suite::RtSettings& rts) noexcept
+                                              const suite::RtSettings& rts,
+                                              int maxPoly) noexcept
 {
     const auto scaleType = static_cast<suite::ScaleLockType>(std::clamp(rts.scaleLockType, 0, 11));
 
@@ -845,8 +1096,10 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
         rtMidiActivityHold_ = 8;
 
         if (msg.isSysEx()) {
-            if (romReady)
-                board_->sendMidiBytes(raw, static_cast<size_t>(rawLen));
+            if (romReady) {
+                for (auto& b : boards_)
+                    b->sendMidiBytes(raw, static_cast<size_t>(rawLen));
+            }
             // Also mirror valid Single Parameter / Single Tone / Additive SysEx into standalone_
             k3::ParsedSysex parsed;
             if (k3::parseK3Sysex(raw, static_cast<size_t>(rawLen), parsed)) {
@@ -880,7 +1133,7 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                 updateHeldMaskRt(prevMapped, false);
                 standalone_.noteOff(prevMapped);
                 if (romReady)
-                    board_->sendMidiShort(static_cast<uint8_t>(0x80 | chBits), static_cast<uint8_t>(prevMapped), 0u);
+                    sendHwNoteOffRt(chIdx, chBits, prevMapped);
             }
             const int note = suite::applyScaleLock(rawNote, rts.scaleLockRoot, scaleType);
             const int vel = suite::shapeVelocity127(msg.getVelocity(), rts.velocityCurve);
@@ -888,9 +1141,7 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             updateHeldMaskRt(note, true);
             standalone_.noteOn(note, vel);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0x90 | chBits),
-                                      static_cast<uint8_t>(note),
-                                      static_cast<uint8_t>(vel));
+                sendHwNoteOnRt(chIdx, chBits, note, vel, maxPoly);
         } else if (msg.isNoteOff()) {
             const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
             const int stored = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
@@ -899,26 +1150,25 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             updateHeldMaskRt(note, false);
             standalone_.noteOff(note);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0x80 | chBits),
-                                      static_cast<uint8_t>(note),
-                                      0u);
+                sendHwNoteOffRt(chIdx, chBits, note);
         } else if (msg.isPitchWheel()) {
             const int pb = msg.getPitchWheelValue();
             rtPitchBend14_ = pb;
             standalone_.setPitchBend14(pb);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xE0 | chBits),
-                                      static_cast<uint8_t>(pb & 0x7F),
-                                      static_cast<uint8_t>((pb >> 7) & 0x7F));
+                sendHwCtrlToAwakeRt(static_cast<uint8_t>(0xE0 | chBits),
+                                    static_cast<uint8_t>(pb & 0x7F),
+                                    static_cast<uint8_t>((pb >> 7) & 0x7F));
         } else if (msg.isChannelPressure()) {
             const float shaped = suite::shapeCurve01(static_cast<float>(msg.getChannelPressureValue()) / 127.0f,
                                                      rts.aftertouchCurve);
             const int press = std::clamp(static_cast<int>(std::lround(shaped * 127.0f)), 0, 127);
+            rtChanPressure7_ = press;
             standalone_.setChannelPressure7(press);
             if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | chBits),
-                                      static_cast<uint8_t>(press),
-                                      0u);
+                sendHwCtrlToAwakeRt(static_cast<uint8_t>(0xD0 | chBits),
+                                    static_cast<uint8_t>(press),
+                                    0u);
         } else if (msg.isAftertouch()) {
             const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
             const int stored = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
@@ -927,10 +1177,12 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                                                      rts.aftertouchCurve);
             const int press = std::clamp(static_cast<int>(std::lround(shaped * 127.0f)), 0, 127);
             standalone_.setPolyPressure7(note, press);
-            if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xD0 | chBits),
-                                      static_cast<uint8_t>(press),
-                                      0u);
+            if (romReady) {
+                const int owner = rtHwNoteBoard_[static_cast<size_t>(chIdx)][static_cast<size_t>(note)];
+                const size_t bi = (owner >= 0 && owner < kNumHwBoards) ? static_cast<size_t>(owner) : 0u;
+                boards_[bi]->sendMidiShort(static_cast<uint8_t>(0xD0 | chBits), static_cast<uint8_t>(press), 0u);
+                rtHwBoardCtrl_[bi].chanPressure7 = press;
+            }
         } else if (msg.isController()) {
             const int cc = msg.getControllerNumber();
             const int val = msg.getControllerValue();
@@ -947,30 +1199,43 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
                 clearActiveNoteMapRt();
+                clearHwRoutingRt(true);
                 standalone_.allSoundOff();
-                if (romReady)
-                    board_->sendMidiShort(0xB0u, 120u, 0u);
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->sendMidiShort(0xB0u, 120u, 0u);
+                }
                 continue;
             }
             if (cc == 123) {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
                 clearActiveNoteMapRt();
+                clearHwRoutingRt(false);
                 standalone_.allNotesOff();
-                if (romReady)
-                    board_->sendMidiShort(0xB0u, 123u, 0u);
+                if (romReady) {
+                    for (auto& b : boards_)
+                        b->sendMidiShort(0xB0u, 123u, 0u);
+                }
                 continue;
             }
             if (cc == 1) {
                 rtModWheel7_ = val;
                 standalone_.setModWheel7(val);
             } else if (cc == 7) {
+                rtVolumeCc7_ = val;
                 standalone_.setVolumeCc7(val);
             } else if (cc == 64) {
                 const bool down = rts.sustainInverted ? (val < 64) : (val >= 64);
+                rtHwSustainDown_ = down;
                 standalone_.setSustainPedal(down);
-                if (romReady)
-                    board_->sendMidiShort(0xB0u, 64u, down ? 127u : 0u);
+                if (romReady) {
+                    sendHwCtrlToAwakeRt(0xB0u, 64u, down ? 127u : 0u);
+                    if (!down) {
+                        rtHwBoardSusLo_.fill(0u);
+                        rtHwBoardSusHi_.fill(0u);
+                    }
+                }
                 continue;
             }
 
@@ -980,26 +1245,36 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                     const int mappedVal = static_cast<int>(std::lround(midiCc_.valueFor(rawParams_[i])));
                     if (k3::getNativeParamValue(sp, specs_[i].k3ParamNum) != mappedVal) {
                         k3::setNativeParamValue(sp, specs_[i].k3ParamNum, mappedVal);
-                        if (romReady)
-                            board_->queueHostParamChange(specs_[i].k3ParamNum, mappedVal);
+                        if (romReady) {
+                            for (auto& b : boards_)
+                                b->queueHostParamChange(specs_[i].k3ParamNum, mappedVal);
+                        }
                     }
                 }
                 standalone_.setPatch(sp);
             }
 
-            if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xB0 | ((msg.getChannel() - 1) & 0x0F)),
-                                      static_cast<uint8_t>(cc),
-                                      static_cast<uint8_t>(val));
+            if (romReady) {
+                const uint8_t ccStatus = static_cast<uint8_t>(0xB0 | ((msg.getChannel() - 1) & 0x0F));
+                if (cc == 1 || cc == 7) {
+                    sendHwCtrlToAwakeRt(ccStatus, static_cast<uint8_t>(cc), static_cast<uint8_t>(val));
+                } else if (cc == 65) {
+                    for (auto& b : boards_)
+                        b->sendMidiShort(ccStatus, static_cast<uint8_t>(cc), static_cast<uint8_t>(val));
+                } else {
+                    boards_[0]->sendMidiShort(ccStatus, static_cast<uint8_t>(cc), static_cast<uint8_t>(val));
+                }
+            }
         } else if (msg.isProgramChange() && !rts.ignoreProgramChange) {
             const int pc = std::clamp(msg.getProgramChangeNumber(), 0, k3::kTonesPerBank - 1);
             pendingMidiBankMsb_.store(rtBankMsb_, std::memory_order_relaxed);
             pendingMidiBankLsb_.store(rtBankLsb_, std::memory_order_relaxed);
             pendingMidiProgram_.store(pc, std::memory_order_release);
-            if (romReady)
-                board_->sendMidiShort(static_cast<uint8_t>(0xC0 | ((msg.getChannel() - 1) & 0x0F)),
-                                      static_cast<uint8_t>(pc),
-                                      0u);
+            if (romReady) {
+                const uint8_t pcStatus = static_cast<uint8_t>(0xC0 | ((msg.getChannel() - 1) & 0x0F));
+                for (auto& b : boards_)
+                    b->sendMidiShort(pcStatus, static_cast<uint8_t>(pc), 0u);
+            }
         }
     }
 }
@@ -1056,7 +1331,7 @@ void OpenAMK3Processor::publishSnapshotRt(bool romReady) noexcept {
     snap.keybedVisible = keybedVisible_.load(std::memory_order_acquire);
     snap.midiActivity = (rtMidiActivityHold_ > 0);
 
-    const k3::K3Patch livePatch = romReady ? board_->readEditBufferPatch() : standalone_.patch();
+    const k3::K3Patch livePatch = romReady ? boards_[0]->readEditBufferPatch() : standalone_.patch();
     snap.patch = livePatch;
 
     const int slotIdx = std::clamp(currentPatchIdx_.load(std::memory_order_acquire), 0, 49);
@@ -1066,8 +1341,16 @@ void OpenAMK3Processor::publishSnapshotRt(bool romReady) noexcept {
     formatLedDisplays(snap, livePatch, slotIdx, pNum);
 
     if (romReady) {
-        snap.voiceLevels = board_->voiceLevels();
-        snap.activeVoices = board_->activeVoiceCount();
+        std::array<float, 6> mergedLevels{};
+        int totalActive = 0;
+        for (const auto& b : boards_) {
+            const auto lv = b->voiceLevels();
+            for (size_t v = 0u; v < 6u; ++v)
+                mergedLevels[v] = std::max(mergedLevels[v], lv[v]);
+            totalActive += b->activeVoiceCount();
+        }
+        snap.voiceLevels = mergedLevels;
+        snap.activeVoices = totalActive;
     } else {
         snap.voiceLevels = standalone_.hardwareVoiceLevels();
         snap.activeVoices = standalone_.activeVoiceCount();
@@ -1138,8 +1421,10 @@ void OpenAMK3Processor::parameterChanged(const juce::String& paramID, float newV
         k3::setNativeParamValue(p, spec->k3ParamNum, intVal);
         standalone_.setPatch(p);
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->queueHostParamChange(spec->k3ParamNum, intVal);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->queueHostParamChange(spec->k3ParamNum, intVal);
+        }
     }
 
     if (lastSession_)
@@ -1230,12 +1515,14 @@ void OpenAMK3Processor::selectBankPatch(const juce::String& bankId, int slotIdx)
 
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom()) {
-            if (bankChanged)
-                board_->seedInternalBank(bankTones, hasBankHarmonics ? &bankHarmonics : nullptr, clampedSlot);
-            else if (hasBankHarmonics)
-                board_->setAdditiveHarmonics(bankHarmonics, true);
-            board_->applyPatchImmediate(unpacked, clampedSlot);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_) {
+                if (bankChanged)
+                    b->seedInternalBank(bankTones, hasBankHarmonics ? &bankHarmonics : nullptr, clampedSlot);
+                else if (hasBankHarmonics)
+                    b->setAdditiveHarmonics(bankHarmonics, true);
+                b->applyPatchImmediate(unpacked, clampedSlot);
+            }
             rtLastFwTone_ = clampedSlot + 1;
         }
     }
@@ -1277,8 +1564,10 @@ void OpenAMK3Processor::loadInitPatch() {
     standalone_.setPatch(initP);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(initP, -1);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->applyPatchImmediate(initP, -1);
+        }
     }
     {
         std::lock_guard<std::mutex> bLock(bankMutex_);
@@ -1307,8 +1596,10 @@ void OpenAMK3Processor::loadMutatedPatch(float amount01) {
     standalone_.setPatch(p);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(p, -1);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->applyPatchImmediate(p, -1);
+        }
     }
     patchDirty_.store(true, std::memory_order_release);
     pushUndoSnapshot("mutate");
@@ -1328,8 +1619,11 @@ void OpenAMK3Processor::revertCurrentPatch() {
     standalone_.setPatch(p);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(p, currentPatchIdx_.load(std::memory_order_acquire));
+        if (boards_[0] && boards_[0]->hasRom()) {
+            const int curSlot = currentPatchIdx_.load(std::memory_order_acquire);
+            for (auto& b : boards_)
+                b->applyPatchImmediate(p, curSlot);
+        }
     }
     patchDirty_.store(false, std::memory_order_release);
     pushUndoSnapshot("revert");
@@ -1698,8 +1992,11 @@ void OpenAMK3Processor::pastePatchFromClipboard() {
     setAllAdditiveHarmonics(clipboardHarmonics_, false);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(clipboardPatch_, currentPatchIdx_.load(std::memory_order_acquire));
+        if (boards_[0] && boards_[0]->hasRom()) {
+            const int curSlot = currentPatchIdx_.load(std::memory_order_acquire);
+            for (auto& b : boards_)
+                b->applyPatchImmediate(clipboardPatch_, curSlot);
+        }
     }
     if (clipboardPatchName_.isNotEmpty()) {
         std::lock_guard<std::mutex> bLock(bankMutex_);
@@ -1723,8 +2020,10 @@ void OpenAMK3Processor::setAdditiveHarmonic(int harmonicIndex0to127, uint8_t lev
     standalone_.setAdditiveHarmonics(copy);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->setAdditiveHarmonics(copy, true);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->setAdditiveHarmonics(copy, true);
+        }
     }
     patchDirty_.store(true, std::memory_order_release);
     if (pushUndo)
@@ -1745,8 +2044,10 @@ void OpenAMK3Processor::setAllAdditiveHarmonics(const k3::AdditiveHarmonics& har
     standalone_.setAdditiveHarmonics(sanitized);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->setAdditiveHarmonics(sanitized, true);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->setAdditiveHarmonics(sanitized, true);
+        }
     }
     patchDirty_.store(true, std::memory_order_release);
     if (pushUndo)
@@ -1837,8 +2138,10 @@ bool OpenAMK3Processor::importSysexFile(const juce::File& file, juce::String& ou
         if (toCartridge || parsed.isCartridgeBank) {
             {
                 std::lock_guard<std::mutex> lock(boardMutex_);
-                if (board_)
-                    board_->loadCartridgeBank(parsed.bankTones, parsed.hasAdditiveWave ? &parsed.additiveHarmonics : nullptr);
+                for (auto& b : boards_) {
+                    if (b)
+                        b->loadCartridgeBank(parsed.bankTones, parsed.hasAdditiveWave ? &parsed.additiveHarmonics : nullptr);
+                }
             }
             patchManager_.setCartridgePath("cart_a", file.getFullPathName());
 
@@ -1909,8 +2212,11 @@ bool OpenAMK3Processor::importSysexFile(const juce::File& file, juce::String& ou
         standalone_.setPatch(p);
         {
             std::lock_guard<std::mutex> lock(boardMutex_);
-            if (board_ && board_->hasRom())
-                board_->applyPatchImmediate(p, std::clamp(parsed.singleToneSlot % 50, 0, 49));
+            if (boards_[0] && boards_[0]->hasRom()) {
+                const int targetSlot = std::clamp(parsed.singleToneSlot % 50, 0, 49);
+                for (auto& b : boards_)
+                    b->applyPatchImmediate(p, targetSlot);
+            }
         }
         {
             std::lock_guard<std::mutex> bLock(bankMutex_);
@@ -2009,9 +2315,9 @@ bool OpenAMK3Processor::backupSram(const juce::File& file) const {
     std::array<uint8_t, k3::K3Board::kNvramBackupSize> sram{};
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (!board_ || !board_->hasRom())
+        if (!boards_[0] || !boards_[0]->hasRom())
             return false;
-        sram = board_->backupSram();
+        sram = boards_[0]->backupSram();
     }
     file.getParentDirectory().createDirectory();
     return file.replaceWithData(sram.data(), sram.size());
@@ -2026,12 +2332,14 @@ bool OpenAMK3Processor::restoreSram(const juce::File& file) {
     k3::AdditiveHarmonics restoredHarm{};
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (!board_ || !board_->hasRom())
+        if (!boards_[0] || !boards_[0]->hasRom())
             return false;
-        if (!board_->restoreSram(static_cast<const uint8_t*>(mb.getData()), mb.getSize()))
-            return false;
-        restoredPatch = board_->readEditBufferPatch();
-        restoredHarm = board_->readInternalAdditiveHarmonics();
+        for (auto& b : boards_) {
+            if (!b->restoreSram(static_cast<const uint8_t*>(mb.getData()), mb.getSize()))
+                return false;
+        }
+        restoredPatch = boards_[0]->readEditBufferPatch();
+        restoredHarm = boards_[0]->readInternalAdditiveHarmonics();
     }
     syncApvtsFromPatch(restoredPatch);
     setAllAdditiveHarmonics(restoredHarm, true);
@@ -2392,8 +2700,11 @@ void OpenAMK3Processor::applyPatchBlock(const juce::MemoryBlock& mb) {
     standalone_.setPatch(p);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(p, xml->getIntAttribute("slot", 0));
+        if (boards_[0] && boards_[0]->hasRom()) {
+            const int targetSlot = xml->getIntAttribute("slot", 0);
+            for (auto& b : boards_)
+                b->applyPatchImmediate(p, targetSlot);
+        }
     }
     {
         std::lock_guard<std::mutex> bLock(bankMutex_);
@@ -2505,8 +2816,8 @@ suite::HardwareRomInfo OpenAMK3Processor::buildHardwareRomInfo(std::function<voi
         info.crc32Hex = romCrcStr_;
         info.sha256 = romShaStr_;
         info.dspTelemetry = romLoaded_.load(std::memory_order_acquire)
-            ? "12.000 MHz 8031 + 41.67 kHz 6-Voice Wave ASIC + 6x SSM2044 VCF + MN3009 BBD"
-            : "Zero-ROM Clean-Room Harmonic Mipmap + 128-Harmonic DFT + SSM2044 VCF + MN3009 BBD";
+            ? "4x 12.000 MHz 8031 (24 Voices) + 41.67 kHz Wave ASIC + 24x SSM2044 VCF + MN3009 BBD"
+            : "Zero-ROM Clean-Room 24-Voice Harmonic Mipmap + 128-Harmonic DFT + 24x SSM2044 VCF + MN3009 BBD";
     }
     info.onBrowseRom = std::move(onBrowse);
     info.onBackupNvram = std::move(onBackup);
@@ -2651,8 +2962,10 @@ void OpenAMK3Processor::setStateInformation(const void* data, int sizeInBytes) {
     standalone_.setPatch(restoredPatch);
     {
         std::lock_guard<std::mutex> lock(boardMutex_);
-        if (board_ && board_->hasRom())
-            board_->applyPatchImmediate(restoredPatch, slot);
+        if (boards_[0] && boards_[0]->hasRom()) {
+            for (auto& b : boards_)
+                b->applyPatchImmediate(restoredPatch, slot);
+        }
     }
 
     {

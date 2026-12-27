@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.1
+
+- **24-Voice Polyphony in Both Standalone DSP and Hardware ROM Modes**:
+  - Raised `K3StandaloneEngine` maximum and default polyphony from 12/6 voices to 24 voices, with full 24-voice stereo spread, SSM2044 filtering, and folded 6-LED voice telemetry.
+  - Stacked 4 synchronized 6-voice `K3Board` instances (`4 x 6 = 24` voices) in Hardware ROM mode with per-note board ownership, Solo/Mono routing to primary Board 0, full patch/controller/SysEx mirroring, and automatic idle sleep on secondary boards to keep low-polyphony CPU minimal while preserving full release tails and identical single-voice loudness.
+  - Updated Extended Settings polyphony limit max/default to 24 voices.
+- **Windows Release Packaging Fix**:
+  - Explicitly targeted `Release` VST3, Standalone, and CLAP outputs in Windows CI, verified non-empty `Contents/x86_64-win/*.vst3` binary before validation and zipping, and enforced `pluginval` exit-code checking.
+
 ## v1.0.0 - Initial Release
 
 - **Cycle-Accurate 1986 K3 / K3m Hardware Motherboard Emulation (`src/hw/`)**:

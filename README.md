@@ -1,6 +1,6 @@
 # OpenAM-K3
 
-**OpenAM-K3** is a hardware-level and zero-ROM-fallback virtual instrument (VST3, AU, CLAP, LV2, and Standalone) modeling the 1986 **K3 / K3m** 6-voice Hybrid Digital Wave Memory, 128-Harmonic User Additive, **SSM2044** 4-Pole Analog VCF, and **MN3009** Stereo BBD Chorus Synthesizer.
+**OpenAM-K3** is a hardware-level and zero-ROM-fallback virtual instrument (VST3, AU, CLAP, LV2, and Standalone) modeling the 1986 **K3 / K3m** Hybrid Digital Wave Memory, 128-Harmonic User Additive, **SSM2044** 4-Pole Analog VCF, and **MN3009** Stereo BBD Chorus Synthesizer with 24-voice polyphony in both Hardware ROM and Standalone DSP modes.
 
 ![OpenAM-K3 Hardware & Studio Interface](docs/screenshots/preview.png)
 
@@ -12,12 +12,12 @@ OpenAM-K3 features a dual-engine hybrid architecture that works immediately out 
 
 1. **Cycle-Accurate 8031 Hardware ROM Engine (`HW 8031 5-ROM`)**
    - Executes the unmodified 32 KB `6P-16` 8031 OS firmware at **12.000 MHz** (`1.0 MHz` machine-cycle clock, Timer 0 `333.33 Hz` control/EG/LED interrupt, Timer 1 `31,250`-baud hardware UART MIDI).
-   - Decodes the 6-voice **41.667 kHz** (`12 MHz / 288`) Digital Wave ASIC directly through the `6P-12` dyadic 6-octave bandlimit mipmap decoder PROM, `6P-09` & `6P-10` 32-wavetable base/delta Wave ROMs, `6P-11` 3-bit hardware linear interpolator PROM, and dual 1 KB User Additive Wave RAM (`0xA800` / `0xB000`).
-   - Demultiplexes all 23 channels of the 12-bit DAC sample-and-hold bus (`0x9800..0x985C`) into 6 per-voice **SSM2044** 4-pole active-capacitor analog low-pass filters, 1-pole OTA Low-Cut HPF, **BA6110** VCA, and 7-mode **MN3009** Stereo BBD Chorus / Ensemble.
+   - Stacks 4 synchronized 6-voice **41.667 kHz** (`12 MHz / 288`) K3 boards for **24-voice polyphony** (with idle secondary boards sleeping at minimal CPU), decoding the Digital Wave ASIC directly through the `6P-12` dyadic 6-octave bandlimit mipmap decoder PROM, `6P-09` & `6P-10` 32-wavetable base/delta Wave ROMs, `6P-11` 3-bit hardware linear interpolator PROM, and dual 1 KB User Additive Wave RAM (`0xA800` / `0xB000`).
+   - Demultiplexes all 23 channels of the 12-bit DAC sample-and-hold bus (`0x9800..0x985C`) per board into 24 per-voice **SSM2044** 4-pole active-capacitor analog low-pass filters, 1-pole OTA Low-Cut HPF, **BA6110** VCA, and 7-mode **MN3009** Stereo BBD Chorus / Ensemble.
 
 2. **Zero-ROM Clean-Room Standalone Engine (`STANDALONE DSP`)**
    - Synthesizes clean-room mathematical harmonic equivalents of all 31 cyclic digital waveforms across 6 octave-bandlimited mipmaps (zero copyrighted ROM bytes embedded), paired with the full **128-Harmonic DFT User Additive Wave (#32)** and **Analog White Noise (#33)**.
-   - Feeds the identical Newton-Raphson **SSM2044** 4-pole analog VCF, 1-pole Low-Cut HPF, **BA6110** VCA, and 7-mode **MN3009** Stereo BBD Chorus, expandable up to 12-voice polyphony.
+   - Feeds the identical Newton-Raphson **SSM2044** 4-pole analog VCF, 1-pole Low-Cut HPF, **BA6110** VCA, and 7-mode **MN3009** Stereo BBD Chorus with 24-voice polyphony.
 
 3. **Studio & Performance Features**
    - **Bundled 100-Tone Curated Library**: Ships with **Alan M Bank A** (50 patches + User Wave) and **Alan M Bank B** (50 patches + User Wave), plus automatic extraction of the 50 internal factory tones when hardware ROMs are loaded.

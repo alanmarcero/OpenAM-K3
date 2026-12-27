@@ -355,7 +355,7 @@ K3HardwarePanel::K3HardwarePanel(k3_plugin::OpenAMK3Processor& processor)
             onParamContextMenu("porta_on", portaBtn_);
     };
 
-    stylePad(soloBtn_, "Solo Mono Mode", "Toggle Solo Monophonic vs 6-Voice Polyphonic mode (right-click for CC / Lock / Value)", amberOn);
+    stylePad(soloBtn_, "Solo Mono Mode", "Toggle Solo Monophonic vs 24-Voice Polyphonic mode (right-click for CC / Lock / Value)", amberOn);
     soloBtn_.onClick = [this]() {
         if (proc_.midiCc().isLocked("mono_mode"))
             return;

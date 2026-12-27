@@ -185,12 +185,46 @@ void testAll100TranslatedPatchesStandalone() {
     K3_CHECK(audibleCount == 100);
 }
 
+void test24VoicePolyphony() {
+    k3::K3StandaloneEngine eng;
+    eng.prepare(48000.0);
+    k3::K3Patch p = k3::makeInitPatch();
+    p.chorus = 0;
+    p.vcaAttack = 0;
+    p.vcaSustain = 31;
+    p.vcfCutoff = 85;
+    eng.setPatch(p);
+    eng.setVoiceSpread(0.75f);
+
+    K3_CHECK(k3::K3StandaloneEngine::kMaxVoices == 24);
+    for (int i = 0; i < 24; ++i)
+        eng.noteOn(48 + i, 100);
+
+    std::vector<float> L(4096, 0.0f), R(4096, 0.0f);
+    eng.render(L.data(), R.data(), 4096);
+    K3_CHECK(eng.activeVoiceCount() == 24);
+    K3_CHECK(computeRms(L.data(), R.data(), 4096) > 0.01);
+
+    double stereoDiff = 0.0;
+    for (size_t i = 512; i < 4096; ++i)
+        stereoDiff += std::abs(double(L[i]) - double(R[i]));
+    K3_CHECK(stereoDiff > 1.0);
+
+    const auto leds = eng.hardwareVoiceLevels();
+    for (float lv : leds)
+        K3_CHECK(lv > 0.1f);
+
+    eng.allSoundOff();
+    K3_CHECK(eng.activeVoiceCount() == 0);
+}
+
 } // namespace
 
 int main() {
     testAll34WavesAndAdditiveDrawbars();
     testSsm2044SelfOscillationAndChorusModes();
     testSampleRatesAndBlockSizes();
+    test24VoicePolyphony();
     testAll100TranslatedPatchesStandalone();
     std::printf("[PASS] test_k3_standalone_dsp\n");
     return 0;

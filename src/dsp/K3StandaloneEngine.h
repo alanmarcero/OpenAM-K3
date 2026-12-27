@@ -17,12 +17,12 @@ namespace k3 {
 //     (zero ROM bytes embedded!) into 6 octave-bandlimited mipmaps (512..16 samples/cycle)
 //   - Live 128-Harmonic DFT User Additive Wave (#32) with full 6-level octave bandlimiting
 //   - Analog White Noise Generator (#33) routed via authentic Osc-Balance Noise VCA
-//   - Up to 12-voice polyphony (default 6 hardware voices, expandable in Settings)
-//   - 12x SSM2044 4-pole Newton-Raphson active-capacitor VCF -> 1-pole OTA Low-Cut HPF -> BA6110 VCA
+//   - Up to 24-voice polyphony (default 24 voices, configurable in Settings)
+//   - 24x SSM2044 4-pole Newton-Raphson active-capacitor VCF -> 1-pole OTA Low-Cut HPF -> BA6110 VCA
 //   - 7-Mode Stereo MN3009 BBD Chorus & Dual-LFO Ensemble
 class K3StandaloneEngine {
 public:
-    static constexpr int kMaxVoices = 12;
+    static constexpr int kMaxVoices = 24;
     static constexpr int kNumWaves = 32;  // 0 = silence, 1..31 = clean-room harmonic waves
     static constexpr int kNumMips = 6;    // maxHarm: 128, 64, 32, 16, 8, 4
     static constexpr int kTableSize = 512;
@@ -132,7 +132,7 @@ private:
 
     std::array<Voice, kMaxVoices> voices_{};
     uint64_t noteCounter_ = 0u;
-    int maxPoly_ = 6;
+    int maxPoly_ = kMaxVoices;
     double lastMonoNoteSemi_ = 60.0;
     bool hasLastNote_ = false;
 

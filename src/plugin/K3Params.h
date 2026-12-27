@@ -53,7 +53,7 @@ inline const std::vector<Spec>& allSpecs() {
         {"pitch_bend_range", "Pitch Bend Range",   "BEND RNG", "MIX",
          "Pitch Bend Wheel Semitone Range (0..12 semitones)", 5, 0, 12, 2},
         {"mono_mode",        "Solo Mono Mode",     "SOLO",     "MIX",
-         "Toggle Solo Monophonic Voice Assignment vs 6-Voice Polyphonic Mode", 102, 0, 1, 0},
+         "Toggle Solo Monophonic Voice Assignment vs 24-Voice Polyphonic Mode", 102, 0, 1, 0},
 
         // SSM2044 VCF & HPF
         {"vcf_cutoff",       "VCF Cutoff",         "CUTOFF",   "VCF",
