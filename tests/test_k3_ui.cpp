@@ -163,8 +163,9 @@ int main() {
     // 3. Editor construction: SUITE-035 immediate toolbar patch display + bounds/tooltip audit
     std::unique_ptr<k3_plugin::OpenAMK3Editor> editor(
         static_cast<k3_plugin::OpenAMK3Editor*>(proc.createEditor()));
-    K3_CHECK(editor->getWidth() == 1180);
-    K3_CHECK(editor->getHeight() == 760);
+    K3_CHECK(editor->getWidth() == k3_plugin::OpenAMK3Editor::kLogicalW);
+    K3_CHECK(editor->getHeight() == k3_plugin::OpenAMK3Editor::kStandardH);
+    K3_CHECK(editor->keybed().getBottom() == editor->currentLogicalHeight() - k3_plugin::OpenAMK3Editor::kFooterH);
 
     // Verify toolbar patch button immediately shows cold-boot patch title before any timer callback
     bool foundPatchBtn = false;
@@ -178,7 +179,7 @@ int main() {
     }
     K3_CHECK(foundPatchBtn);
 
-    // Audit zero overlaps & 100% tooltips in standard 1180x760 mode
+    // Audit zero overlaps & 100% tooltips in standard 1180x780 mode
     int checkedStandard = 0;
     int tipsStandard = 0;
     auditNoSiblingOverlaps(editor->stageComponent(), checkedStandard);
@@ -186,10 +187,19 @@ int main() {
     K3_CHECK(checkedStandard > 100);
     K3_CHECK(tipsStandard >= 70);
 
-    // Expand Additive Harmonics Deck -> 1180x940 and re-audit zero overlaps & 100% tooltips
+    // Verify keybed-hidden heights stay cleanly above the 20 px version footer
+    editor->setKeybedVisible(false);
+    K3_CHECK(editor->getHeight() == k3_plugin::OpenAMK3Editor::kStandardH - k3_plugin::OpenAMK3Editor::kKeybedH);
+    K3_CHECK(editor->studioDeck().getBottom() == editor->currentLogicalHeight() - k3_plugin::OpenAMK3Editor::kFooterH);
     editor->setAdditiveExpanded(true);
-    K3_CHECK(editor->getWidth() == 1180);
-    K3_CHECK(editor->getHeight() == 940);
+    K3_CHECK(editor->getHeight() == k3_plugin::OpenAMK3Editor::kExpandedH - k3_plugin::OpenAMK3Editor::kKeybedH);
+    K3_CHECK(editor->additiveDeck().getBottom() == editor->currentLogicalHeight() - k3_plugin::OpenAMK3Editor::kFooterH);
+    editor->setKeybedVisible(true);
+
+    // Audit Expanded Additive Harmonics Deck (1180x960) for zero overlaps & 100% tooltips
+    K3_CHECK(editor->getWidth() == k3_plugin::OpenAMK3Editor::kLogicalW);
+    K3_CHECK(editor->getHeight() == k3_plugin::OpenAMK3Editor::kExpandedH);
+    K3_CHECK(editor->keybed().getBottom() == editor->currentLogicalHeight() - k3_plugin::OpenAMK3Editor::kFooterH);
     int checkedExpanded = 0;
     int tipsExpanded = 0;
     auditNoSiblingOverlaps(editor->stageComponent(), checkedExpanded);

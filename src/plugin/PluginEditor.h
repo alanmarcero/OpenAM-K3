@@ -28,8 +28,9 @@ public:
     static constexpr int kStudioDeckH   = k3_ui::K3StudioDeck::kDeckH;     // 332 (y = 292..624)
     static constexpr int kAdditiveDeckH = k3_ui::K3AdditiveDeck::kDeckH;   // 180 (y = 624..804 when expanded)
     static constexpr int kKeybedH       = k3_ui::K3Keybed::kBedH;          // 136
-    static constexpr int kStandardH     = kToolbarH + kUtilityBarH + kHardwareH + kStudioDeckH + kKeybedH; // 760
-    static constexpr int kExpandedH     = kStandardH + kAdditiveDeckH;                                     // 940
+    static constexpr int kFooterH       = 20;
+    static constexpr int kStandardH     = kToolbarH + kUtilityBarH + kHardwareH + kStudioDeckH + kKeybedH + kFooterH; // 780
+    static constexpr int kExpandedH     = kStandardH + kAdditiveDeckH;                                                 // 960
 
     explicit OpenAMK3Editor(OpenAMK3Processor& processor);
     ~OpenAMK3Editor() override;

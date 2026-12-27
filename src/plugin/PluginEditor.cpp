@@ -212,7 +212,7 @@ OpenAMK3Editor::OpenAMK3Editor(OpenAMK3Processor& processor)
     };
 
     styleUtilBtn(additiveToggleBtn_, "Toggle Additive Drawbar Deck",
-                 "Expand or collapse the 128-Harmonic User Additive Wave #32 Drawbar Editor (1180x760 <-> 1180x940)",
+                 "Expand or collapse the 128-Harmonic User Additive Wave #32 Drawbar Editor (1180x780 <-> 1180x960)",
                  amber);
     additiveToggleBtn_.onClick = [this]() { setAdditiveExpanded(!additiveExpanded_); };
 
@@ -281,7 +281,7 @@ OpenAMK3Editor::~OpenAMK3Editor() {
 }
 
 int OpenAMK3Editor::currentLogicalHeight() const noexcept {
-    int h = kToolbarH + kUtilityBarH + kHardwareH + kStudioDeckH; // 624
+    int h = kToolbarH + kUtilityBarH + kHardwareH + kStudioDeckH + kFooterH; // 644
     if (additiveExpanded_)
         h += kAdditiveDeckH; // +180
     if (keybedVisible_)
@@ -390,7 +390,7 @@ void OpenAMK3Editor::layoutStage() {
         y += kKeybedH;
     }
 
-    const juce::Rectangle<int> overlayArea(24, kToolbarH + 8, kLogicalW - 48, logH - kToolbarH - 16);
+    const juce::Rectangle<int> overlayArea(24, kToolbarH + 8, kLogicalW - 48, logH - kToolbarH - kFooterH - 16);
     if (patchBrowser_)
         patchBrowser_->setBounds(overlayArea);
     if (settingsDialog_)
@@ -416,6 +416,20 @@ void OpenAMK3Editor::paintStageBackground(juce::Graphics& g) const {
     g.setColour(juce::Colour(0xff9eb0c2));
     g.drawText(waveSummaryText_, juce::Rectangle<float>(468.0f, float(kToolbarH + 3), 354.0f, 20.0f),
                juce::Justification::centred, true);
+
+    // Bottom version footer bar, right-padded clear of JUCE's 18x18 resize grip.
+    const auto tbTheme = suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, juce::Colour(0xff24c6c9));
+    const auto footer = stage_.getLocalBounds().removeFromBottom(kFooterH);
+    g.setColour(tbTheme.bg);
+    g.fillRect(footer);
+    g.setColour(tbTheme.border);
+    g.fillRect(footer.getX(), footer.getY(), footer.getWidth(), 1);
+    g.setFont(k3_ui::K3Fonts::instance().mono(10.0f));
+    g.setColour(tbTheme.muted);
+    g.drawText("v" JucePlugin_VersionString,
+               footer.reduced(8, 1).withTrimmedRight(18),
+               juce::Justification::centredRight,
+               true);
 }
 
 void OpenAMK3Editor::paintOverChildren(juce::Graphics& g) {
@@ -699,6 +713,7 @@ void OpenAMK3Editor::openSettingsDialog(int /*initialTabIndex*/) {
             patchBrowser_->setTheme(tbTheme);
         if (settingsDialog_)
             settingsDialog_->setTheme(tbTheme);
+        stage_.repaint();
         if (s.tooltipsEnabled && !tooltipWindow_)
             tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, 550);
         else if (!s.tooltipsEnabled && tooltipWindow_)

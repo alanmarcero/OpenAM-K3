@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.0.2
+
+- **Bottom Version Footer Bar**:
+  - Added a 20 px bottom footer bar across all editor views (standard `1180 x 780`, additive deck expanded `1180 x 960`, and keybed-hidden layouts) showing the plugin version right-aligned clear of the bottom-right resize grip with zero overlap against the keybed, drawbars, or overlays.
+
 ## v1.0.1
 
 - **24-Voice Polyphony in Both Standalone DSP and Hardware ROM Modes**:
