@@ -480,6 +480,95 @@ int main() {
             proc.midiCc().assignCc("vcf_cutoff", -1);
         }
 
+        // 10b. Interactive MIDI Learn: arm, ignore CC 120/121/123, capture CC 64, CC 0, and CC 74
+        // through processBlock with immediate DSP apply, DAC & Unison live CC sync, flushHostNotification, unlearn, and Esc cancel.
+        if (auto* cutP = proc.apvts().getParameter("vcf_cutoff")) {
+            cutP->setValueNotifyingHost(cutP->convertTo0to1(40.0f));
+            juce::AudioBuffer<float> mlBuf(2, 128);
+            juce::MidiBuffer mlMidi;
+            proc.processBlock(mlBuf, mlMidi);
+            const int hostCutoff = proc.readUiSnapshot().patch.vcfCutoff;
+
+            const int baseChildren = editor->getNumChildComponents();
+            proc.midiCc().startLearn("vcf_cutoff", editor.get());
+            K3_CHECK(proc.midiCc().isLearning("vcf_cutoff"));
+            K3_CHECK(proc.midiCc().learningDisplayName() == cutP->getName(64));
+            K3_CHECK(editor->getNumChildComponents() == baseChildren + 1);
+
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 121, 0), 1);
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 123, 0), 2);
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(proc.midiCc().isLearning("vcf_cutoff"));
+            K3_CHECK(proc.midiCc().assignment("vcf_cutoff") == -1);
+
+            // CC 64 (Sustain) must be captured by MIDI Learn rather than swallowed by early continue
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 64, 127), 0);
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(!proc.midiCc().isLearning());
+            K3_CHECK(proc.midiCc().assignment("vcf_cutoff") == 64);
+            K3_CHECK(proc.midiCc().hasMapping(64));
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == 99);
+            K3_CHECK(proc.midiCc().flushHostNotification());
+            K3_CHECK(!proc.midiCc().flushHostNotification());
+
+            // CC 0 (Bank Select MSB) can also be learned and applied
+            proc.midiCc().startLearn("vcf_cutoff", editor.get());
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 0, 0), 0);
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(proc.midiCc().assignment("vcf_cutoff") == 0);
+            K3_CHECK(!proc.midiCc().hasMapping(64));
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == 0);
+            K3_CHECK(proc.midiCc().flushHostNotification());
+
+            // Normal CC 74 + unlearn restores host cutoff
+            proc.midiCc().startLearn("vcf_cutoff", editor.get());
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 74, 127), 0);
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(proc.midiCc().assignment("vcf_cutoff") == 74);
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == 99);
+            K3_CHECK(proc.midiCc().flushHostNotification());
+            K3_CHECK(!proc.midiCc().hasMapping(0));
+
+            proc.midiCc().assignCc("vcf_cutoff", -1);
+            mlMidi.clear();
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(proc.midiCc().assignment("vcf_cutoff") == -1);
+            K3_CHECK(!proc.midiCc().hasMapping(74));
+            K3_CHECK(proc.readUiSnapshot().patch.vcfCutoff == hostCutoff);
+
+            // Authentic 8-Bit DAC & Analog Unison live MIDI CC sync
+            proc.midiCc().startLearn(k3_params::kAuthenticDacId, editor.get());
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 75, 0), 0);
+            proc.processBlock(mlBuf, mlMidi);
+            K3_CHECK(proc.midiCc().assignment(k3_params::kAuthenticDacId) == 75);
+            K3_CHECK(!proc.readUiSnapshot().authenticDac);
+            K3_CHECK(proc.midiCc().flushHostNotification());
+            proc.midiCc().assignCc(k3_params::kAuthenticDacId, -1);
+
+            proc.midiCc().startLearn(suite::kParamUnisonOn, &editor->hardwarePanel().unisonStrip());
+            mlMidi.clear();
+            mlMidi.addEvent(juce::MidiMessage::controllerEvent(1, 76, 127), 0);
+            proc.processBlock(mlBuf, mlMidi);
+            editor->refreshFromProcessorNow();
+            K3_CHECK(proc.midiCc().assignment(suite::kParamUnisonOn) == 76);
+            K3_CHECK(editor->hardwarePanel().unisonStrip().isUnisonEnabled());
+            K3_CHECK(proc.midiCc().flushHostNotification());
+            proc.midiCc().assignCc(suite::kParamUnisonOn, -1);
+            editor->refreshFromProcessorNow();
+
+            // Esc cancels active MIDI Learn and detaches the banner cleanly
+            proc.midiCc().startLearn("vcf_cutoff", editor.get());
+            K3_CHECK(editor->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)));
+            K3_CHECK(!proc.midiCc().isLearning());
+            K3_CHECK(editor->getNumChildComponents() == baseChildren);
+        }
+
         // 11. Wave 3: Adversarial Patch/Bank Names, Filename Sanitization & PatchBrowser 0-Result + Esc Clear
         {
             proc.createUserBank(": * ? \" /");

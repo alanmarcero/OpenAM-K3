@@ -622,7 +622,7 @@ void OpenAMK3Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const double tuneRatio = (rts.masterTuneA4Hz / 440.0) * std::pow(2.0, rts.masterTuneCents / 1200.0);
     const bool authDac = (authenticDacRaw_ == nullptr)
         ? rts.authenticDac
-        : (authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
+        : (midiCc_.valueFor(authenticDacRaw_) >= 0.5f);
     const int maxPoly = (rts.polyphonyLimit > 0)
         ? std::clamp(rts.polyphonyLimit, 1, kMaxTotalVoices)
         : kMaxTotalVoices;
@@ -1223,14 +1223,6 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
             const int cc = msg.getControllerNumber();
             const int val = msg.getControllerValue();
 
-            if (cc == 0) {
-                rtBankMsb_ = val;
-                continue;
-            }
-            if (cc == 32) {
-                rtBankLsb_ = val;
-                continue;
-            }
             if (cc == 120) {
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
@@ -1255,30 +1247,14 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                 }
                 continue;
             }
-            if (cc == 1) {
-                rtModWheel7_ = val;
-                standalone_.setModWheel7(val);
-            } else if (cc == 7) {
-                rtVolumeCc7_ = val;
-                standalone_.setVolumeCc7(val);
-            } else if (cc == 64) {
-                const bool down = rts.sustainInverted ? (val < 64) : (val >= 64);
-                rtHwSustainDown_ = down;
-                standalone_.setSustainPedal(down);
-                if (romReady) {
-                    sendHwCtrlToAwakeRt(0xB0u, 64u, down ? 127u : 0u);
-                    if (!down) {
-                        rtHwBoardSusLo_.fill(0u);
-                        rtHwBoardSusHi_.fill(0u);
-                    }
-                }
-                continue;
-            }
 
-            if (midiCc_.applyCc(cc, val)) {
+            const bool ccConsumed = (cc < 120) && midiCc_.applyCc(cc, val);
+            if (ccConsumed) {
+                rtLastCcRev_ = midiCc_.revision();
                 auto sp = standalone_.patch();
                 for (size_t i = 0u; i < specs_.size(); ++i) {
-                    const int mappedVal = static_cast<int>(std::lround(midiCc_.valueFor(rawParams_[i])));
+                    const int mappedVal = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(rawParams_[i]))),
+                                                     specs_[i].minVal, specs_[i].maxVal);
                     if (k3::getNativeParamValue(sp, specs_[i].k3ParamNum) != mappedVal) {
                         k3::setNativeParamValue(sp, specs_[i].k3ParamNum, mappedVal);
                         if (romReady) {
@@ -1288,6 +1264,40 @@ void OpenAMK3Processor::processIncomingMidiRt(const juce::MidiBuffer& midi,
                     }
                 }
                 standalone_.setPatch(sp);
+            }
+
+            if (cc == 0) {
+                if (!ccConsumed)
+                    rtBankMsb_ = val;
+                continue;
+            }
+            if (cc == 32) {
+                if (!ccConsumed)
+                    rtBankLsb_ = val;
+                continue;
+            }
+            if (cc == 64) {
+                if (!ccConsumed) {
+                    const bool down = rts.sustainInverted ? (val < 64) : (val >= 64);
+                    rtHwSustainDown_ = down;
+                    standalone_.setSustainPedal(down);
+                    if (romReady) {
+                        sendHwCtrlToAwakeRt(0xB0u, 64u, down ? 127u : 0u);
+                        if (!down) {
+                            rtHwBoardSusLo_.fill(0u);
+                            rtHwBoardSusHi_.fill(0u);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (cc == 1) {
+                rtModWheel7_ = val;
+                standalone_.setModWheel7(val);
+            }
+            if (cc == 7) {
+                rtVolumeCc7_ = val;
+                standalone_.setVolumeCc7(val);
             }
 
             if (romReady) {
@@ -1362,7 +1372,7 @@ void OpenAMK3Processor::publishSnapshotRt(bool romReady) noexcept {
     snap.romLoaded = romLoaded_.load(std::memory_order_acquire);
     snap.cartridgeMode = cartridgeSelected_.load(std::memory_order_acquire);
     snap.authenticDac = (authenticDacRaw_ == nullptr)
-        || (authenticDacRaw_->load(std::memory_order_relaxed) >= 0.5f);
+        || (midiCc_.valueFor(authenticDacRaw_) >= 0.5f);
     snap.additiveExpanded = additiveExpanded_.load(std::memory_order_acquire);
     snap.keybedVisible = keybedVisible_.load(std::memory_order_acquire);
     snap.midiActivity = (rtMidiActivityHold_ > 0);

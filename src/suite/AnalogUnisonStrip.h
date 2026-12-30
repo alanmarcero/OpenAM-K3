@@ -262,7 +262,17 @@ public:
 
     void syncFromProcessor()
     {
-        const auto next = refs_.read();
+        syncFromProcessor(refs_.read());
+    }
+
+    template <typename CcMap>
+    void syncFromProcessor(const CcMap &cc)
+    {
+        syncFromProcessor(refs_.readWithCc(cc));
+    }
+
+    void syncFromProcessor(const AnalogUnisonEnsemble::Params &next)
+    {
         const bool changed = (next.enabled != cached_.enabled)
                           || (next.model != cached_.model)
                           || (next.voices != cached_.voices)

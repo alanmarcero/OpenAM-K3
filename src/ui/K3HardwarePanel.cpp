@@ -511,7 +511,15 @@ void K3HardwarePanel::stepParamCursor(int dir) {
 
 void K3HardwarePanel::updateFromSnapshot(const k3_plugin::UiSnapshot& snap) {
     ledDisplay_.updateFromSnapshot(snap);
-    unisonStrip_.syncFromProcessor();
+    unisonStrip_.syncFromProcessor(proc_.midiCc());
+    if (!panelVolSlider_.isMouseButtonDown()
+        && std::abs(panelVolSlider_.getValue() - static_cast<double>(snap.panelVolume01)) > 0.002) {
+        panelVolSlider_.setValue(static_cast<double>(snap.panelVolume01), juce::dontSendNotification);
+    }
+    if (!panelChorusSlider_.isMouseButtonDown()
+        && std::abs(panelChorusSlider_.getValue() - static_cast<double>(snap.patch.chorus)) > 0.25) {
+        panelChorusSlider_.setValue(static_cast<double>(snap.patch.chorus), juce::dontSendNotification);
+    }
 
     const int nextBank = std::clamp(snap.activeSlot0to49 / 10, 0, 4);
     const int nextTone = std::clamp(snap.activeSlot0to49 % 10, 0, 9);

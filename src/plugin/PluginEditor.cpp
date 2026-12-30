@@ -456,6 +456,8 @@ void OpenAMK3Editor::paintOverChildren(juce::Graphics& g) {
 }
 
 juce::String OpenAMK3Editor::buildHoveredParamSummary() const {
+    if (proc_.midiCc().isLearning())
+        return "MIDI LEARN: " + proc_.midiCc().learningDisplayName().toUpperCase() + "  (MOVE MIDI CC - ESC TO CANCEL)";
     if (!proc_.extendedSettings().hoverBarEnabled)
         return {};
     const auto* c = juce::Desktop::getInstance().getMainMouseSource().getComponentUnderMouse();
@@ -492,10 +494,12 @@ juce::String OpenAMK3Editor::buildHoveredParamSummary() const {
             }
         }
         if (pid.isNotEmpty()) {
-            if (const auto* p = proc_.apvts().getParameter(pid)) {
-                juce::String out = label.toUpperCase() + " : " + p->getCurrentValueAsText();
+            if (proc_.apvts().getParameter(pid) != nullptr) {
+                juce::String out = label.toUpperCase() + " : " + proc_.midiCc().formattedValueFor(pid);
+                if (proc_.midiCc().isLearning(pid))
+                    out += "   [LEARNING]";
                 const int cc = proc_.midiCc().assignment(pid);
-                if (cc >= 0)
+                if (!proc_.midiCc().isLearning(pid) && cc >= 0)
                     out += "   [CC " + juce::String(cc) + "]";
                 if (proc_.midiCc().isLocked(pid))
                     out += "   [LOCKED]";
@@ -1039,6 +1043,10 @@ bool OpenAMK3Editor::keyPressed(const juce::KeyPress& key) {
     const bool settingsOpen = settingsDialog_ && settingsDialog_->isVisible();
 
     if (key.getKeyCode() == juce::KeyPress::escapeKey) {
+        if (proc_.midiCc().isLearning()) {
+            proc_.midiCc().cancelLearn();
+            return true;
+        }
         if (browserOpen) {
             closePatchBrowser();
             return true;

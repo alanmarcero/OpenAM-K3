@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.4
+
+- **Interactive MIDI Learn**:
+  - Added top-level MIDI Learn and MIDI Unlearn items to every parameter right-click menu (including Analog Unison group menus), an in-editor MIDI Learn banner (Esc or click to cancel), and active MIDI Learn status in the utility bar readout.
+  - Routed CC 0, CC 32, and CC 64 through MIDI Learn and CC mapping before Bank Select and Sustain while ignoring MIDI Channel Mode Messages (CC 120-127) during MIDI Learn, and synced learned CCs live to the Authentic 8-Bit DAC toggle and Analog Unison strip.
+
 ## v1.0.3
 
 - **Real-Time DAW Performance**:
